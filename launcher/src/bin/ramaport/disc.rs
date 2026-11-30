@@ -46,6 +46,41 @@ pub struct Disc {
     pub media: Media,
 }
 
+pub enum Decryptor {
+    Rpcs3(PathBuf),
+    PkgLens(PathBuf),
+}
+
+impl Decryptor {
+    fn run(&self, input: &Path, output: &Path) -> Result<(), String> {
+        let (exe, name) = match self {
+            Self::Rpcs3(exe) => (exe, "RPCS3"),
+            Self::PkgLens(exe) => (exe, "PkgLens"),
+        };
+        let mut cmd = Command::new(exe);
+        match self {
+            Self::Rpcs3(_) => cmd.args(["--headless", "--decrypt"]).arg(input),
+            Self::PkgLens(_) => cmd.arg("unself").arg(input).arg("--out").arg(output),
+        };
+        cmd.stdin(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        if let Some(dir) = exe.parent() {
+            cmd.current_dir(dir);
+        }
+        let status = cmd.status().map_err(|e| format!("{name}: {e}"))?;
+        if status.success() && is_elf(output) {
+            Ok(())
+        } else {
+            Err(format!("{name}: {status}"))
+        }
+    }
+}
+
 pub struct LaunchFiles {
     pub root: PathBuf,
     pub eboot: PathBuf,
@@ -116,10 +151,10 @@ impl Disc {
             })
     }
 
-    pub fn prepare(&self, cache: &Path, rpcs3: Option<&Path>) -> Result<LaunchFiles, String> {
+    pub fn prepare(&self, cache: &Path, tools: &[Decryptor]) -> Result<LaunchFiles, String> {
         let cache = cache.join(self.region.id());
-        let eboot = self.prepare_binary(&cache, rpcs3, BINARIES[0])?;
-        let prx = self.prepare_binary(&cache, rpcs3, BINARIES[1])?;
+        let eboot = self.prepare_binary(&cache, tools, BINARIES[0])?;
+        let prx = self.prepare_binary(&cache, tools, BINARIES[1])?;
         let (root, iso) = match &self.media {
             Media::Folder(root) => (root.clone(), None),
             Media::Iso(path) => (cache, Some(path.clone())),
@@ -135,7 +170,7 @@ impl Disc {
     fn prepare_binary(
         &self,
         cache: &Path,
-        rpcs3: Option<&Path>,
+        tools: &[Decryptor],
         names: (&str, &str),
     ) -> Result<PathBuf, String> {
         let (input, output) = names;
@@ -149,7 +184,11 @@ impl Disc {
         if is_elf(&cached) {
             return Ok(cached);
         }
-        let rpc = rpcs3.ok_or_else(|| format!("To prepare {input}, place RPCS3 in tools/rpcs3 beside RamaPort.exe, then click Play again."))?;
+        if tools.is_empty() {
+            return Err(format!(
+                "Extract the full RamaPort ZIP to prepare {input}, then click Play again."
+            ));
+        }
         fs::create_dir_all(cache)
             .map_err(|e| format!("Could not create the executable cache: {e}"))?;
         let tmp =
@@ -163,26 +202,25 @@ impl Disc {
                 .and_then(|bytes| fs::write(&src, bytes)),
         }
         .map_err(|e| format!("Could not read or stage {input}: {e}"))?;
-        let mut cmd = Command::new(rpc);
-        cmd.args(["--headless", "--decrypt"]).arg(&src);
-        cmd.stdin(std::process::Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        if let Some(dir) = rpc.parent() {
-            cmd.current_dir(dir);
-        }
-        let status = cmd
-            .status()
-            .map_err(|e| format!("Could not run RPCS3 for {input}: {e}"))?;
         let ready = tmp.path().join(output);
-        if !status.success() || !is_elf(&ready) {
+        let mut errors = Vec::new();
+        for tool in tools {
+            match tool.run(&src, &ready) {
+                Ok(()) => break,
+                Err(error) => {
+                    errors.push(error);
+                    if ready.exists() {
+                        fs::remove_file(&ready)
+                            .map_err(|e| format!("Could not clear partial {output}: {e}"))?;
+                    }
+                }
+            }
+        }
+        if !is_elf(&ready) {
             return Err(format!(
-                "RPCS3 could not decrypt {input} for {} ({status}).",
-                self.region.id()
+                "Could not decrypt {input} for {} ({}).",
+                self.region.id(),
+                errors.join(", ")
             ));
         }
         // Publish only a finished ELF. Another launcher may finish first.

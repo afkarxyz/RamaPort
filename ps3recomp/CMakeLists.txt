@@ -173,7 +173,7 @@ target_include_directories(ps3recomp_runtime PRIVATE
 if(WIN32)
     target_link_libraries(ps3recomp_runtime PRIVATE
         ws2_32      # Winsock for network modules
-        xinput      # XInput for gamepad
+        $<IF:$<BOOL:${MINGW}>,xinput1_4,xinput>  # Windows inbox XInput (MinGW defaults to 1.3)
         ole32       # COM for WASAPI audio
         bcrypt      # BCryptGenRandom for SSL RNG
     )

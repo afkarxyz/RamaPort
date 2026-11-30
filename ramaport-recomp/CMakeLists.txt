@@ -301,7 +301,6 @@ if(WIN32)
         dxgi
         d3dcompiler
         ws2_32
-        xinput
         ole32
         uuid
     )

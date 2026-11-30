@@ -22,4 +22,12 @@ Install MSYS2 CLANG64 with Clang, CMake and Ninja, plus Python on PATH. The buil
 
 The script uses the toolchain in `C:\msys64\clang64\bin`. To use lifts stored elsewhere, configure CMake with `-DRECOMP_DIR=<ppu-directory>` and `-DSPU_DIR=<spu-directory>`.
 
-For the packaged layout, put the launcher at `dist/RamaPort/RamaPort.exe`. Place the game executable, the matching CLANG64 `libc++.dll` and `sdl3/lib/x64/SDL3.dll` under `dist/RamaPort/RamaPort.Runtime/`. Select your game source in the launcher. Local saves, RPCS3, shader caches and crash logs stay outside the source tree published to GitHub.
+## Package the Windows release
+
+After building the launcher and game in Release mode, run the packaging script from the repository root. It reads the built-in save template from `dist/RamaPort/RamaPort.Runtime/saves/builtin_100/`. Supply the official RPCS3 0.0.43-20673 Windows x64 archive at `out/tools/rpcs3/rpcs3.7z` (or pass `--rpcs3`) and the official PkgLens 1.1.0 Windows x64 ZIP at `out/tools/pkglens/PkgLens-1.1.0-win-x64.zip` (or pass `--pkglens`). The script uses 7-Zip and retrieves third-party notices during packaging.
+
+```powershell
+python tools/package_windows.py
+```
+
+The output is `dist/RamaPort-Windows-x64.zip`. Users extract it and run `RamaPort.exe`. The launcher finds RPCS3 under `RamaPort.Runtime/tools/rpcs3/`.

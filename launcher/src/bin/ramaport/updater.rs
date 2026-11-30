@@ -183,7 +183,7 @@ pub fn install_update(asset_url: &str) -> Result<(), String> {
              if (Test-Path $srcRt) {{ \
                New-Item -ItemType Directory -Force -Path $dstRt | Out-Null; \
                Get-ChildItem -Path $srcRt | Where-Object {{ $_.Name -notin @('gamedata', 'shadercache') }} | ForEach-Object {{ \
-                 Copy-Item -Recurse -Force $_.FullName (Join-Path $dstRt $_.Name) \
+                 Copy-Item -Recurse -Force $_.FullName $dstRt \
                }} \
              }}; \
              Start-Process -FilePath (Join-Path $dst 'RamaPort.exe'); \

@@ -25,7 +25,7 @@ use rune::{
 };
 
 use crate::astryx::TableState;
-use crate::disc::{Disc, LaunchFiles, Media, Region};
+use crate::disc::{Decryptor, Disc, LaunchFiles, Media, Region};
 use crate::trophies::Trophy;
 use crate::updater::UpdateInfo;
 
@@ -1029,7 +1029,7 @@ impl App {
         self.status = format!("Preparing game executables ({})…", disc.region.id());
         let handle = self.handle.clone();
         thread::spawn(move || {
-            let result = disc.prepare(&profile_dir().join("iso_cache"), find_rpcs3_exe().as_deref());
+            let result = disc.prepare(&profile_dir().join("iso_cache"), &disc_decryptors());
             handle.update(move |app, _| {
                 app.preparing = false;
                 match result {
@@ -1274,12 +1274,30 @@ fn checkout_root(exe_dir: &Path) -> Option<&Path> {
     })
 }
 
-fn find_rpcs3_exe() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
-    std::iter::once(dir.join("tools/rpcs3/rpcs3.exe"))
-        .chain(checkout_root(dir).map(|root| root.join("out/tools/rpcs3/rpcs3.exe")))
-        .find(|p| p.is_file())
+fn disc_decryptors() -> Vec<Decryptor> {
+    let Ok(exe) = std::env::current_exe() else { return Vec::new() };
+    let Some(dir) = exe.parent() else { return Vec::new() };
+    let tools = dir.join("RamaPort.Runtime/tools");
+    let portable = tools.join("pkglens/PkgLens-CLI.exe");
+    // The official RPCS3 Windows build requires these DLLs in the system
+    // directory. Its module verifier explicitly rejects app-local copies.
+    let system_ready = std::env::var_os("SystemRoot").is_some_and(|root| {
+        let system = PathBuf::from(root).join("System32");
+        ["vulkan-1.dll", "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll",
+         "vcruntime140.dll", "vcruntime140_1.dll", "MFPlat.dll", "MFReadWrite.dll"]
+            .iter().all(|dll| system.join(dll).is_file())
+    });
+    let mut found = Vec::new();
+    if (system_ready || !portable.is_file())
+        && let Some(rpc) = [tools.join("rpcs3/rpcs3.exe"), dir.join("tools/rpcs3/rpcs3.exe")]
+            .into_iter()
+            .chain(checkout_root(dir).map(|root| root.join("out/tools/rpcs3/rpcs3.exe")))
+            .find(|path| path.is_file())
+    {
+        found.push(Decryptor::Rpcs3(rpc));
+    }
+    if portable.is_file() { found.push(Decryptor::PkgLens(portable)); }
+    found
 }
 
 fn auto_detect_game_dir() -> Option<PathBuf> {

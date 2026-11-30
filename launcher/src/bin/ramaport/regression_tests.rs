@@ -141,19 +141,19 @@ fn european_raw_folder_uses_its_own_cache_and_original_disc_root() {
         fs::write(dir.join("EBOOT.elf"), elf).unwrap();
         fs::write(dir.join("CARS3.prx"), elf).unwrap();
         if region == Region::Usa {
-            assert!(disc.prepare(&cache, None).is_err());
+            assert!(disc.prepare(&cache, &[]).is_err());
         }
     }
-    let files = disc.prepare(&cache, None).unwrap();
+    let files = disc.prepare(&cache, &[]).unwrap();
     assert_eq!(files.root, tmp.path());
     assert!(files.iso.is_none());
     assert_eq!(files.eboot, cache.join("BLES00620/EBOOT.elf"));
     assert_eq!(files.prx, cache.join("BLES00620/CARS3.prx"));
     assert!(!usr.join("EBOOT.elf").exists());
     fs::write(usr.join("CARS3.prx"), elf).unwrap();
-    assert_eq!(disc.prepare(&cache, None).unwrap().prx, usr.join("CARS3.prx"));
+    assert_eq!(disc.prepare(&cache, &[]).unwrap().prx, usr.join("CARS3.prx"));
     fs::write(cache.join("BLES00620/EBOOT.elf"), []).unwrap();
-    assert!(disc.prepare(&cache, None).is_err());
+    assert!(disc.prepare(&cache, &[]).is_err());
 }
 
 #[test]

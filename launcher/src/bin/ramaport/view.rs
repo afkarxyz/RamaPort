@@ -942,7 +942,7 @@ fn settings(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
                 kit,
                 "savedata",
                 "Save Data",
-                "Browse or back up your Cars: Race-O-Rama save slots (BLUS30319).",
+                "Browse or back up your Cars: Race-O-Rama save slots for the selected game region.",
                 vec![action(
                     kit,
                     "open-saves",
@@ -1041,9 +1041,9 @@ fn control_columns(action: El, keyboard: El, playstation: El, xbox: El) -> El {
         .gap(12.0)
         .px(10.0)
         .child(el().grow(1.0).min_w(0.0).child(action))
-        .child(el().w(148.0).child(keyboard))
-        .child(el().w(196.0).child(playstation))
-        .child(el().w(136.0).child(xbox))
+        .child(el().w(144.0).child(keyboard))
+        .child(el().w(182.0).child(playstation))
+        .child(el().w(182.0).child(xbox))
 }
 
 fn pad_cell(kit: &Kit, image: Option<&Image>, label: &str) -> El {
@@ -1089,8 +1089,8 @@ fn controls(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
             title,
             current,
             &key_options,
-            136.0,
-            136.0,
+            132.0,
+            132.0,
             Placement::BottomStart,
             !active,
             open,
@@ -1120,6 +1120,7 @@ fn controls(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
     )
     .key("control-steer-r");
     let ds_options: Vec<String> = DUALSHOCK_LABELS.iter().map(|s| (*s).to_owned()).collect();
+    let xb_options: Vec<String> = XBOX_LABELS.iter().map(|s| (*s).to_owned()).collect();
     let mut list = col().w_full().child(steer_left).child(steer_right);
     for (index, name) in PAD_ACTIONS.iter().enumerate() {
         let mapped = app.settings.pad_map[index].min(14);
@@ -1134,8 +1135,8 @@ fn controls(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
             name,
             &app.settings.key_map[index],
             &key_options,
-            136.0,
-            136.0,
+            132.0,
+            132.0,
             Placement::BottomStart,
             !active,
             k_open,
@@ -1158,8 +1159,8 @@ fn controls(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
             name,
             DUALSHOCK_LABELS[mapped],
             &ds_options,
-            147.0,
-            147.0,
+            142.0,
+            142.0,
             Placement::BottomStart,
             !active,
             open,
@@ -1175,12 +1176,38 @@ fn controls(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
             },
             overlays,
         );
+        let xb_toggle = format!("xbox-btn-{index}");
+        let xb_open = app.menu.as_deref() == Some(xb_toggle.as_str());
+        let xb_tk = xb_toggle.clone();
+        let xb_select = ui::select(
+            kit,
+            &xb_toggle,
+            name,
+            XBOX_LABELS[mapped],
+            &xb_options,
+            142.0,
+            142.0,
+            Placement::BottomStart,
+            !active,
+            xb_open,
+            move |app: &mut App| {
+                app.menu = (app.menu.as_ref() != Some(&xb_tk)).then(|| xb_tk.clone());
+            },
+            |app: &mut App| app.menu = None,
+            move |app: &mut App, chosen: &str, _| {
+                if let Some(target) = XBOX_LABELS.iter().position(|&l| l == chosen) {
+                    app.remap_pad(index, target);
+                }
+                app.menu = None;
+            },
+            overlays,
+        );
         list = list.child(
             control_columns(
                 body(kit, *name),
                 key_select,
                 row().gap(7.0).center_y().child(art(dualshock, 21.0, 21.0)).child(select),
-                pad_cell(kit, xbox_art, XBOX_LABELS[mapped]),
+                row().gap(7.0).center_y().child(art(xbox_art, 21.0, 21.0)).child(xb_select),
             )
             .key(format!("control-{index}")),
         );

@@ -1261,6 +1261,68 @@ fn view(app: &App, _: &mut Cx<App>) -> El {
     astryx::root(shell, overlays)
 }
 
+#[cfg(windows)]
+fn center_window(window: &WindowHandle) {
+    use rune::raw_window_handle::RawWindowHandle;
+    use windows_sys::Win32::{
+        Foundation::RECT,
+        Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        },
+        UI::WindowsAndMessaging::{
+            GetWindowRect, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+        },
+    };
+
+    let _ = window.with_raw_handle(|handle| {
+        let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+            return;
+        };
+        let hwnd = handle.hwnd.get() as _;
+        let mut frame = RECT::default();
+        let mut display = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..MONITORINFO::default()
+        };
+        unsafe {
+            #[link(name = "dwmapi")]
+            unsafe extern "system" {
+                fn DwmSetWindowAttribute(
+                    hwnd: *mut std::ffi::c_void,
+                    dw_attribute: u32,
+                    pv_attribute: *const std::ffi::c_void,
+                    cb_attribute: u32,
+                ) -> i32;
+            }
+            const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+            const DWMWCP_ROUND: u32 = 2;
+            let pref = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&raw const pref).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if GetWindowRect(hwnd, &mut frame) == 0 || GetMonitorInfoW(monitor, &mut display) == 0 {
+                return;
+            }
+            let area = display.rcWork;
+            let x = area.left + ((area.right - area.left) - (frame.right - frame.left)) / 2;
+            let y = area.top + ((area.bottom - area.top) - (frame.bottom - frame.top)) / 2;
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+    });
+}
+
 fn main() {
     #[cfg(windows)]
     rune::set_app_icon_resource(1);
@@ -1277,6 +1339,8 @@ fn main() {
     let native_window = Rc::new(RefCell::new(None));
     let remember_window = native_window.clone();
     let app = RuneApp::new(spec).on_window(move |window| {
+        #[cfg(windows)]
+        center_window(window);
         *remember_window.borrow_mut() = Some(window.clone());
     });
     let handle = app.handle();

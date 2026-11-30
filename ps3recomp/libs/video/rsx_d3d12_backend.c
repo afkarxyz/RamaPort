@@ -1371,18 +1371,27 @@ static HWND create_window(u32 width, u32 height, const char* title)
     wc.lpszClassName = "ps3recomp_d3d12";
     RegisterClassExA(&wc);
 
-    {   /* v154: a window larger than the screen's work area is shrunk (same aspect); DXGI scales the image */
-        RECT wa;
-        if (SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0)) {
-            const double mw = (double)(wa.right - wa.left) * 0.95, mh = (double)(wa.bottom - wa.top) * 0.90;
-            if (mw > 64 && mh > 64 && ((double)width > mw || (double)height > mh)) {
-                double k = mw / (double)width; if (mh / (double)height < k) k = mh / (double)height;
-                width = (u32)((double)width * k); height = (u32)((double)height * k);
-            }
+    RECT wa = {0};
+    int have_wa = SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0);
+    if (have_wa) {
+        /* v154: a window larger than the screen's work area is shrunk (same aspect); DXGI scales the image */
+        const double mw = (double)(wa.right - wa.left) * 0.95, mh = (double)(wa.bottom - wa.top) * 0.90;
+        if (mw > 64 && mh > 64 && ((double)width > mw || (double)height > mh)) {
+            double k = mw / (double)width; if (mh / (double)height < k) k = mh / (double)height;
+            width = (u32)((double)width * k); height = (u32)((double)height * k);
         }
     }
     RECT wr = {0, 0, (LONG)width, (LONG)height};
     AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);
+    int win_w = (int)(wr.right - wr.left);
+    int win_h = (int)(wr.bottom - wr.top);
+    int win_x = CW_USEDEFAULT, win_y = CW_USEDEFAULT;
+    if (have_wa) {
+        win_x = (int)wa.left + ((int)(wa.right - wa.left) - win_w) / 2;
+        win_y = (int)wa.top + ((int)(wa.bottom - wa.top) - win_h) / 2;
+        if (win_x < (int)wa.left) win_x = (int)wa.left;
+        if (win_y < (int)wa.top)  win_y = (int)wa.top;
+    }
 
     /* Keep the display awake unless running headless (see rsx_null_backend.c). */
     const char* hl_env = getenv("HEADLESS");
@@ -1394,8 +1403,7 @@ static HWND create_window(u32 width, u32 height, const char* title)
         headless ? WS_EX_TOOLWINDOW : 0, "ps3recomp_d3d12",
         title ? title : "ps3recomp (D3D12)",
         WS_OVERLAPPEDWINDOW | (headless ? 0 : WS_VISIBLE),
-        CW_USEDEFAULT, CW_USEDEFAULT,
-        wr.right - wr.left, wr.bottom - wr.top,
+        win_x, win_y, win_w, win_h,
         NULL, NULL, GetModuleHandle(NULL), NULL);
 }
 

@@ -129,6 +129,12 @@ impl App {
             settings.game_dir = found.to_string_lossy().into_owned();
             let _ = settings.save(&settings_path);
         }
+        // `RAMAPORT_SMOKE_PAGE=settings` opens that page for a headless `--snap`; `welcome`
+        // shows the first-run page as if no game source were chosen (nothing is saved).
+        let smoke_page = std::env::var("RAMAPORT_SMOKE_PAGE").ok();
+        if smoke_page.as_deref() == Some("welcome") {
+            settings.game_dir.clear();
+        }
         let source_edit = TextEdit::new(&settings.game_dir);
         let ready = is_valid_source(Path::new(&settings.game_dir));
         Self {
@@ -137,7 +143,7 @@ impl App {
             cache: None,
             icon: None,
             cover: None,
-            page: Page::Garage,
+            page: if smoke_page.as_deref() == Some("settings") { Page::Settings } else { Page::Garage },
             settings,
             settings_path,
             source_edit,

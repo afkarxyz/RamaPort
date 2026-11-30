@@ -5433,6 +5433,72 @@ static int jg_wait(u32 ea)
 #endif
 extern SPURS_JOB_TLS uint32_t g_spurs_job_mbox, g_spurs_job_mbox_intr, g_spurs_job_cmd;
 extern SPURS_JOB_TLS int g_spurs_job_mbox_valid;
+extern SPURS_JOB_TLS uint32_t g_spurs_tls_spu_id;
+
+#ifdef _WIN32
+enum { JCMT_HELPERS = 3, JCMT_MAX_BATCH = 128 };
+static INIT_ONCE          s_jcmt_once = INIT_ONCE_STATIC_INIT;
+static SRWLOCK            s_jcmt_submit_lock = SRWLOCK_INIT;
+static SRWLOCK            s_jcmt_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE s_jcmt_work_cv = CONDITION_VARIABLE_INIT;
+static CONDITION_VARIABLE s_jcmt_done_cv = CONDITION_VARIABLE_INIT;
+static u32                s_jcmt_eas[JCMT_MAX_BATCH];
+static u32                s_jcmt_size_desc;
+static int                s_jcmt_base_idx;
+static volatile LONG      s_jcmt_count;
+static volatile LONG      s_jcmt_next;
+static volatile LONG      s_jcmt_active;
+static volatile LONG      s_jcmt_gen;
+
+static DWORD WINAPI jcmt_worker(LPVOID arg)
+{
+    uint32_t spu_id = (uint32_t)(uintptr_t)arg;   /* 2..4 */
+    g_spurs_tls_spu_id = spu_id;
+    LONG seen_gen = 0;
+    for (;;) {
+        AcquireSRWLockExclusive(&s_jcmt_lock);
+        while (s_jcmt_gen == seen_gen)
+            SleepConditionVariableSRW(&s_jcmt_work_cv, &s_jcmt_lock, INFINITE, 0);
+        seen_gen = s_jcmt_gen;
+        ReleaseSRWLockExclusive(&s_jcmt_lock);
+
+        LONG count = s_jcmt_count;
+        u32 sdesc  = s_jcmt_size_desc;
+        int bidx   = s_jcmt_base_idx;
+        for (;;) {
+            LONG k = InterlockedIncrement(&s_jcmt_next) - 1;
+            if (k >= count) break;
+            jc_run_one_job(s_jcmt_eas[k], bidx + (int)k, sdesc);
+        }
+        if (InterlockedDecrement(&s_jcmt_active) == 0) {
+            AcquireSRWLockExclusive(&s_jcmt_lock);
+            WakeAllConditionVariable(&s_jcmt_done_cv);
+            ReleaseSRWLockExclusive(&s_jcmt_lock);
+        }
+    }
+    return 0;
+}
+
+static BOOL CALLBACK jcmt_init_once(PINIT_ONCE once, PVOID param, PVOID* ctx)
+{
+    (void)once; (void)param; (void)ctx;
+    for (int i = 0; i < JCMT_HELPERS; i++) {
+        HANDLE h = CreateThread(NULL, 2u << 20, jcmt_worker, (LPVOID)(uintptr_t)(i + 2), 0, NULL);
+        if (h) CloseHandle(h);
+    }
+    return TRUE;
+}
+
+static int jcmt_enabled(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("SPURS_MT_JOBS");
+        v = (e && *e == '0') ? 0 : 1;
+    }
+    return v;
+}
+#endif
 
 /* SPURS_EVENT_D3=<n>: probe. The value a job query returns to the PPU is read
  * from the completion event's data3 field (the guest stores r7 at sp+0xB8 and
@@ -5526,6 +5592,79 @@ static void jc_execute(u32 entry_ea, u32* cur_pc_io, u32 jc_ea, u32 size_desc)
 
         if (cmd != 0 && op == 0) {                    /* JOB */
             { extern u32 g_spurs_job_ls_handle; g_spurs_job_ls_handle = jc_ea; }
+#ifdef _WIN32
+            if (jcmt_enabled() && TryAcquireSRWLockExclusive(&s_jcmt_submit_lock)) {
+                u32 batch_eas[JCMT_MAX_BATCH];
+                int batch_n = 0;
+                u32 scan_pc = pc;
+                u64 scan_cmd = cmd;
+                u64 latched_after = 0;
+                int guard_steps = 0;
+                for (;;) {
+                    u32 sop = (u32)(scan_cmd & 7);
+                    if (scan_cmd != 0 && sop == 0) {
+                        batch_eas[batch_n++] = (u32)(scan_cmd & ~7ull);
+                        u64 fol = vm_read64(scan_pc + 8);
+                        if (append_only && (fol & 7) == 3) latched_after = fol;
+                        else latched_after = 0;
+                        scan_pc += 8;
+                        if (batch_n >= JCMT_MAX_BATCH) break;
+                        scan_cmd = latched_after ? latched_after : vm_read64(scan_pc);
+                        latched_after = 0;
+                        continue;
+                    }
+                    if (scan_cmd == 0) {   /* NOP */
+                        if (++guard_steps > 256) break;
+                        scan_pc += 8;
+                        scan_cmd = vm_read64(scan_pc);
+                        continue;
+                    }
+                    if (sop == 3) {        /* NEXT */
+                        if (++guard_steps > 256) break;
+                        scan_pc = (u32)(scan_cmd & ~7ull);
+                        scan_cmd = vm_read64(scan_pc);
+                        continue;
+                    }
+                    break;   /* SYNC/LWSYNC, GUARD, END, CALL, RET, etc. */
+                }
+                if (batch_n >= 2) {
+                    InitOnceExecuteOnce(&s_jcmt_once, jcmt_init_once, NULL, NULL);
+                    memcpy(s_jcmt_eas, batch_eas, (size_t)batch_n * sizeof(u32));
+                    s_jcmt_size_desc = size_desc;
+                    s_jcmt_base_idx  = jobs;
+                    s_jcmt_count     = batch_n;
+                    s_jcmt_next      = 0;
+                    s_jcmt_active    = JCMT_HELPERS + 1;
+
+                    AcquireSRWLockExclusive(&s_jcmt_lock);
+                    InterlockedIncrement(&s_jcmt_gen);
+                    WakeAllConditionVariable(&s_jcmt_work_cv);
+                    ReleaseSRWLockExclusive(&s_jcmt_lock);
+
+                    g_spurs_tls_spu_id = 1;
+                    for (;;) {
+                        LONG k = InterlockedIncrement(&s_jcmt_next) - 1;
+                        if (k >= batch_n) break;
+                        jc_run_one_job(s_jcmt_eas[k], jobs + (int)k, size_desc);
+                    }
+                    if (InterlockedDecrement(&s_jcmt_active) != 0) {
+                        AcquireSRWLockExclusive(&s_jcmt_lock);
+                        while (s_jcmt_active != 0)
+                            SleepConditionVariableSRW(&s_jcmt_done_cv, &s_jcmt_lock, INFINITE, 0);
+                        ReleaseSRWLockExclusive(&s_jcmt_lock);
+                    }
+                    ReleaseSRWLockExclusive(&s_jcmt_submit_lock);
+
+                    jobs += batch_n;
+                    idle = 0;
+                    for (int s = 0; s < batch_n; s++) jc_signal_done(jc_ea);
+                    pc = scan_pc;
+                    next_link = latched_after;
+                    continue;
+                }
+                ReleaseSRWLockExclusive(&s_jcmt_submit_lock);
+            }
+#endif
             /* The completion job can release the memory containing the NEXT
              * that follows it. Latch that published link before signalling
              * the producer, as the SPURS command fetcher does. Leave an END
@@ -5534,6 +5673,7 @@ static void jc_execute(u32 entry_ea, u32* cur_pc_io, u32 jc_ea, u32 size_desc)
                 u64 following = vm_read64(pc + 8);
                 if ((following & 7) == 3) next_link = following;
             }
+            g_spurs_tls_spu_id = 1;
             jc_run_one_job((u32)(cmd & ~7ull), jobs++, size_desc);
             idle = 0;                    /* real work: the chain is healthy */
             /* Signal per JOB, not per lap. The application waits once for each

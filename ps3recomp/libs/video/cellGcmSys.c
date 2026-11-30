@@ -3548,6 +3548,9 @@ u32 cellGcmResolveLocated(int local, u32 offset)
 {
     if (local)
         return s_config.localAddress + offset;
+    u32 ea = cellGcmResolveIO(offset);
+    if (ea)
+        return ea;
     return cellGcmResolveOffset(offset);
 }
 

@@ -135,6 +135,70 @@ int64_t sys_memory_allocate(ppu_context* ctx)
 }
 
 /* ---------------------------------------------------------------------------
+ * sys_memory_allocate_from_container (syscall 350)
+ *
+ * r3 = size
+ * r4 = container_id
+ * r5 = flags (page size)
+ * r6 = pointer to receive allocated address (u32*)
+ * -----------------------------------------------------------------------*/
+int64_t sys_memory_allocate_from_container(ppu_context* ctx)
+{
+    uint32_t size         = LV2_ARG_U32(ctx, 0);
+    uint32_t container_id = LV2_ARG_U32(ctx, 1);
+    uint32_t flags        = LV2_ARG_U32(ctx, 2);
+    uint32_t addr_out     = LV2_ARG_PTR(ctx, 3);
+
+    uint32_t alignment = (flags & SYS_MEMORY_PAGE_SIZE_1M) ? 0x100000u : 0x10000u;
+    size = VM_ALIGN_UP(size, alignment);
+    if (size == 0)
+        return (int64_t)(int32_t)CELL_EINVAL;
+
+    bump_lock();
+    if (g_sys_mem_bump_ptr == 0)
+        g_sys_mem_bump_ptr = SYS_MEM_ALLOC_BASE;
+    g_sys_mem_bump_ptr = VM_ALIGN_UP(g_sys_mem_bump_ptr, alignment);
+    if (g_sys_mem_bump_ptr + size > SYS_MEM_ALLOC_END) {
+        bump_unlock();
+        return (int64_t)(int32_t)CELL_ENOMEM;
+    }
+
+    int slot = -1;
+    for (int i = 0; i < SYS_MEMORY_ALLOC_MAX; i++) {
+        if (!g_sys_mem_allocs[i].active) { slot = i; break; }
+    }
+    if (slot < 0) {
+        bump_unlock();
+        return (int64_t)(int32_t)CELL_ENOMEM;
+    }
+
+    uint32_t alloc_addr = g_sys_mem_bump_ptr;
+    g_sys_mem_bump_ptr += size;
+    s_total_allocated += size;
+
+    sys_mem_alloc_info* a = &g_sys_mem_allocs[slot];
+    a->active       = 1;
+    a->addr         = alloc_addr;
+    a->size         = size;
+    a->container_id = (int32_t)container_id;
+    a->page_size    = alignment;
+
+    if (container_id > 0 && container_id <= SYS_MEMORY_CONTAINER_MAX &&
+        g_sys_mem_containers[container_id - 1].active) {
+        g_sys_mem_containers[container_id - 1].used_size += size;
+    }
+    bump_unlock();
+
+    if (vm_commit(alloc_addr, size) != CELL_OK) {
+        a->active = 0;
+        return (int64_t)(int32_t)CELL_ENOMEM;
+    }
+    if (addr_out != 0)
+        write_be32(addr_out, alloc_addr);
+    return CELL_OK;
+}
+
+/* ---------------------------------------------------------------------------
  * sys_memory_free
  *
  * r3 = address
@@ -499,8 +563,9 @@ void sys_memory_init(lv2_syscall_table* tbl)
     g_sys_mem_bump_ptr = 0;
     s_total_allocated  = 0;
 
-    lv2_syscall_register(tbl, SYS_MEMORY_ALLOCATE,             sys_memory_allocate);
-    lv2_syscall_register(tbl, SYS_MEMORY_FREE,                 sys_memory_free);
+    lv2_syscall_register(tbl, SYS_MEMORY_ALLOCATE,                sys_memory_allocate);
+    lv2_syscall_register(tbl, SYS_MEMORY_ALLOCATE_FROM_CONTAINER, sys_memory_allocate_from_container);
+    lv2_syscall_register(tbl, SYS_MEMORY_FREE,                    sys_memory_free);
     lv2_syscall_register(tbl, SYS_MEMORY_GET_USER_MEMORY_SIZE, sys_memory_get_user_memory_size);
     lv2_syscall_register(tbl, SYS_MEMORY_GET_PAGE_ATTRIBUTE,   sys_memory_get_page_attribute);
     lv2_syscall_register(tbl, SYS_MEMORY_CONTAINER_CREATE,     sys_memory_container_create);

@@ -143,11 +143,46 @@ static void hle_sys_spu_printf_initialize(ppu_context* ctx)
     ctx->gpr[3] = 0; /* CELL_OK */
 }
 
+extern "C" {
+void     ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
+uint32_t cellGcmGetFlipStatus(void);
+}
+
+static int ramaport_target_vblank_interval(void)
+{
+    static int iv = 0;
+    if (!iv) {
+        const char* e = getenv("RAMAPORT_FPS");
+        /* Default to 60 FPS (1 vblank per flip); set RAMAPORT_FPS=30 for original PS3 30 FPS cap. */
+        if (e && atoi(e) > 0 && atoi(e) <= 30) iv = 2;
+        else iv = 1;
+        fprintf(stderr, "[ramaport] frame limiter interval=%d (%s)\n",
+                iv, iv == 1 ? "60 FPS" : "30 FPS");
+    }
+    return iv;
+}
+
+static void hle_ramaport_get_flip_status(ppu_context* ctx)
+{
+    if (ctx->lr == 0x00230AF0u && ramaport_target_vblank_interval() == 1) {
+        uint32_t self_ea = (uint32_t)ctx->gpr[30];
+        if (self_ea >= 0x10000u && self_ea < 0xD0000000u && vm_read32(self_ea + 0x64) == 2u) {
+            vm_write32(self_ea + 0x64, 1u);
+        }
+    }
+    ctx->gpr[3] = cellGcmGetFlipStatus();
+}
+
 extern "C" void ps3_load_prx_modules(void)
 {
     ps3_hle_register_ctx(0x26090058u, "sys_prx_load_module", hle_sys_prx_load_module);
     ps3_hle_register_ctx(0x9F18429Du, "sys_prx_start_module", hle_sys_prx_start_module);
     ps3_hle_register_ctx(0x45FE2FCEu, "_sys_spu_printf_initialize", hle_sys_spu_printf_initialize);
+}
+
+extern "C" void ramaport_post_hle_init(void)
+{
+    ps3_hle_register_ctx(0x72A577CEu, "cellGcmGetFlipStatus", hle_ramaport_get_flip_status);
 }
 
 /* ---------------------------------------------------------------------------

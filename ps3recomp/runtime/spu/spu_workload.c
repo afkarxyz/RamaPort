@@ -835,16 +835,36 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
 {
     if (!image || image_size == 0) return 0;
 
-    /* A frame can submit hundreds of jobs running the same program. A byte
-     * comparison with the registered copy is cheaper than hashing the entire
-     * image on each dispatch and still detects changes at the same guest EA. */
+    /* A frame can submit hundreds of jobs running the same program. Fast-check
+     * (ptr, size, first/mid/last qwords) before falling back to full memcmp. */
     spu_workload_entry* entry = NULL;
     uint64_t fp = 0;
-    for (unsigned i = 0; i < s_registry_count; ++i) {
-        spu_job_image* known = __atomic_load_n(&s_registry[i].job_image, __ATOMIC_ACQUIRE);
-        if (known && known->size == image_size && !memcmp(known->bytes, image, image_size)) {
-            entry = &s_registry[i];
+    uint64_t sig0 = 0, sig1 = 0, sig2 = 0;
+    if (image_size >= 24) {
+        memcpy(&sig0, image, 8);
+        memcpy(&sig1, image + (image_size >> 1), 8);
+        memcpy(&sig2, image + image_size - 8, 8);
+    }
+    static _Thread_local struct {
+        const uint8_t* ptr;
+        uint32_t size;
+        uint64_t sig0, sig1, sig2;
+        spu_workload_entry* entry;
+    } s_fast[4];
+    for (int k = 0; k < 4; ++k) {
+        if (s_fast[k].entry && s_fast[k].ptr == image && s_fast[k].size == image_size &&
+            s_fast[k].sig0 == sig0 && s_fast[k].sig1 == sig1 && s_fast[k].sig2 == sig2) {
+            entry = s_fast[k].entry;
             break;
+        }
+    }
+    if (!entry) {
+        for (unsigned i = 0; i < s_registry_count; ++i) {
+            spu_job_image* known = __atomic_load_n(&s_registry[i].job_image, __ATOMIC_ACQUIRE);
+            if (known && known->size == image_size && !memcmp(known->bytes, image, image_size)) {
+                entry = &s_registry[i];
+                break;
+            }
         }
     }
     if (!entry) {
@@ -868,7 +888,22 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
     }
     spu_lifted_entry_fn fn = entry ? entry->fn : NULL;
     int image_id = entry ? entry->image_id : 0;
-    if (entry) fp = entry->fp;
+    if (entry) {
+        fp = entry->fp;
+        static _Thread_local unsigned s_fast_next = 0;
+        int found = 0;
+        for (int k = 0; k < 4; ++k) {
+            if (s_fast[k].entry == entry && s_fast[k].ptr == image && s_fast[k].size == image_size) {
+                found = 1; break;
+            }
+        }
+        if (!found) {
+            unsigned idx = s_fast_next++ & 3u;
+            s_fast[idx].ptr = image; s_fast[idx].size = image_size;
+            s_fast[idx].sig0 = sig0; s_fast[idx].sig1 = sig1; s_fast[idx].sig2 = sig2;
+            s_fast[idx].entry = entry;
+        }
+    }
     if (!fn) {
         /* Capped: an unlifted job a title dispatches every frame (Tornado
          * Outbreak's Wwise audio jobs) wrote 2 GB of these in three minutes,

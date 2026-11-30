@@ -145,6 +145,7 @@ SPURS_JOB_TLS uint32_t g_spurs_job_mbox, g_spurs_job_mbox_intr;
  * expects an answer back through the completion event. */
 SPURS_JOB_TLS uint32_t g_spurs_job_cmd;
 SPURS_JOB_TLS int g_spurs_job_mbox_valid;
+SPURS_JOB_TLS uint32_t g_spurs_tls_spu_id;
 
 int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
                       uint32_t job_ea, uint32_t job_desc_size)
@@ -170,12 +171,27 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
         return -1;
     }
 
-    spu_context ctx;
-    spu_context_init(&ctx, 0);
-    uint8_t* ls = ctx.ls;
+    /* Reuse a per-thread spu_context to avoid 265 KB stack zeroing on every job
+     * (games like Cars: Race-O-Rama dispatch 1000+ EdgeGeom/FragPatch jobs/frame). */
+    static _Thread_local spu_context* tls_ctx = NULL;
+    if (!tls_ctx) {
+        tls_ctx = (spu_context*)calloc(1, sizeof(spu_context));
+        if (!tls_ctx) return -1;
+    }
+    spu_context* pctx = tls_ctx;
+    memset(pctx->gpr, 0, sizeof(pctx->gpr));
+    memset(&pctx->ls, 0, sizeof(spu_context) - offsetof(spu_context, ls));
+    pctx->ls     = pctx->ls_store;
+    pctx->spu_id = g_spurs_tls_spu_id ? g_spurs_tls_spu_id : 1;
+    pctx->status = SPU_STATUS_STOPPED;
+    uint8_t* ls  = pctx->ls;
 
     /* ---- binary at LS 0 (PIC, so delta 0 keeps the lifted addresses) ---- */
     memcpy(ls, vm_base + ea_bin, size_bin);
+    /* Zero everything above size_bin so .bss, ioBuffer padding, oBuffer, and
+     * scratchBuffer never inherit stale floats from a previous job on tls_ctx. */
+    if (size_bin < SPU_LS_SIZE)
+        memset(ls + size_bin, 0, SPU_LS_SIZE - size_bin);
 
     /* ---- regions, following _cellSpursCheckJob's own arithmetic --------- */
     uint32_t p         = ALIGN1024(size_bin);
@@ -334,19 +350,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     }
 
     /* ---- enter the job -------------------------------------------------- */
-    ctx.image_id = image_id;
-    ctx.gpr[1]._u32[0] = (stack_top - 16u) & ~15u;   /* SPU stack grows down */
+    pctx->image_id = image_id;
+    pctx->gpr[1]._u32[0] = (stack_top - 16u) & ~15u;   /* SPU stack grows down */
     /* Link register: where the job returns when it is done. The job manager
      * would pass an address inside itself; 0 makes the job re-enter its own
      * entry at LS 0 and run a bogus second lap. */
-    ctx.gpr[0]._u32[0] = 0x3FF00u;                   /* SPU_JOB_RETURN_LS */
-    ctx.gpr[3]._u32[0] = ctx_ls;                     /* CellSpursJobContext2* */
-    ctx.gpr[4]._u32[0] = desc_ls;                    /* CellSpursJob256*      */
+    pctx->gpr[0]._u32[0] = 0x3FF00u;                   /* SPU_JOB_RETURN_LS */
+    pctx->gpr[3]._u32[0] = ctx_ls;                     /* CellSpursJobContext2* */
+    pctx->gpr[4]._u32[0] = desc_ls;                    /* CellSpursJob256*      */
 
     { static int _n = 0;
       if ((_n < 4 && _n++ < 4))
           fprintf(stderr, "[spurs-job] ENTER r3=%08X r4=%08X r1=%08X entry-fn image=%d\n",
-                  ctx.gpr[3]._u32[0], ctx.gpr[4]._u32[0], ctx.gpr[1]._u32[0],
+                  pctx->gpr[3]._u32[0], pctx->gpr[4]._u32[0], pctx->gpr[1]._u32[0],
                   image_id); }
     /* NOTE: after its work the job's runtime jumps to LS 0 ("return to the
      * jm2 kernel" -- real layout has the kernel at 0, jobs above; we load the
@@ -354,22 +370,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
      * and trips its parameter guard, which HALTS -- ending the run. So the
      * HALT-ASSERT heqi 0x1650 seen once per jm2 job is NORMAL COMPLETION
      * noise, not a failure: the job's real work finished before the jump. */
-    spu_run_with_halt(entry, &ctx);
+    spu_run_with_halt(entry, pctx);
 
-    /* Capture the job's outbound mailbox. These are LS POINTERS TO STRINGS for
-     * the SPU printf service, NOT query results -- value 0x83C0 from the sound
-     * job points at " compressor, 1/n..." inside its own image. An earlier
-     * comment here claimed they carried the title's bus counts; they do not,
-     * and feeding them into the completion event turned 0x40000000 into a 1 GB
-     * allocation request. Kept because the printf service needs them. */
-    memcpy(s_job_ls, ctx.ls, SPU_LS_SIZE);   /* keep the store readable */
-    s_job_ls_valid = 1;
-
-    g_spurs_job_mbox      = spu_channel_has_data(&ctx.ch_out_mbox)
-                          ? ctx.ch_out_mbox.value : 0;
-    g_spurs_job_mbox_intr = spu_channel_has_data(&ctx.ch_out_intr_mbox)
-                          ? ctx.ch_out_intr_mbox.value : 0;
+    /* Capture the job's outbound mailbox. Only copy the 256 KB LS snapshot when
+     * the job actually posted a mailbox word (saves ~256 MB/frame on EdgeGeom). */
+    g_spurs_job_mbox      = spu_channel_has_data(&pctx->ch_out_mbox)
+                          ? pctx->ch_out_mbox.value : 0;
+    g_spurs_job_mbox_intr = spu_channel_has_data(&pctx->ch_out_intr_mbox)
+                          ? pctx->ch_out_intr_mbox.value : 0;
     g_spurs_job_mbox_valid = g_spurs_job_mbox || g_spurs_job_mbox_intr;
+    if (g_spurs_job_mbox_valid) {
+        memcpy(s_job_ls, pctx->ls, SPU_LS_SIZE);   /* keep the store readable */
+        s_job_ls_valid = 1;
+    }
     { uint32_t _cb = g32(job_ea + 0x4C);
       g_spurs_job_cmd = _cb ? (g32(_cb) >> 16) : 0; }
     { static int s_t = -1; if (s_t < 0) s_t = getenv("SPURS_JOB_MBOX") ? 1 : 0;
@@ -378,9 +391,11 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
           fprintf(stderr, "[spurs-job] job 0x%08X posted mbox=0x%08X intr=0x%08X\n",
                   job_ea, g_spurs_job_mbox, g_spurs_job_mbox_intr); }
 
-    if (getenv("SPURS_JOB_DUMP")) {
+    { static int s_jd = -1;
+      if (s_jd < 0) s_jd = getenv("SPURS_JOB_DUMP") ? 1 : 0;
+      if (s_jd) {
         fprintf(stderr, "[spurs-job] job 0x%08X exit: status=0x%X stop=0x%X pc=0x%05X\n",
-                job_ea, ctx.status, ctx.stop_code, ctx.pc);
+                job_ea, pctx->status, pctx->stop_code, pctx->pc);
         /* Post-run view of the same command block: the game polls result/status
          * fields the job writes back -- a before/after diff shows whether the
          * handler delivered its completion or the PPU waits on stale state. */
@@ -393,8 +408,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
             fprintf(stderr, "\n");
         }
         fflush(stderr);
-    }
+    } }
 
-    spu_coh_unregister(&ctx);   /* stack local: out of the reserver set */
+    spu_coh_release(pctx);   /* persistent TLS context: drop any live reservation without table lock */
     return 0;
 }

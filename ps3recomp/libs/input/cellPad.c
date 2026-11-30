@@ -989,6 +989,19 @@ static void pad_poll_backend_do(void)
      * changed, and libpad buffers them; a fresh sweep is a fresh report for
      * every port. cellPadGetData hands each one out exactly once. */
     for (int _i = 0; _i < PAD_MAX_HOST_PORTS; _i++) s_data_fresh[_i] = 1;
+    { static int s_hl = -1;
+      if (s_hl < 0) {
+          const char* e = getenv("HEADLESS");
+          if (!e) e = getenv("PS3RECOMP_D3D12_HEADLESS");
+          s_hl = (e && *e && *e != '0') ? 1 : 0;
+      }
+      if (s_hl) {
+          s_host_state[0].connected = 1;
+          s_host_state[0].buttons = 0;
+          s_host_state[0].analog_lx = s_host_state[0].analog_ly = 128;
+          s_host_state[0].analog_rx = s_host_state[0].analog_ry = 128;
+          return;
+      } }
 
 #ifdef _WIN32
     /* v221B PAD_COST=1: [PADCOST] every 10 s = polls/s and us per poll in the controller sweep and the keyboard/

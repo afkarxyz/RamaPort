@@ -1379,12 +1379,16 @@ static HWND create_window(u32 width, u32 height, const char* title)
     RECT wr = {0, 0, (LONG)width, (LONG)height};
     AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);
 
-    /* Keep the display awake (see rsx_null_backend.c). */
-    SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+    /* Keep the display awake unless running headless (see rsx_null_backend.c). */
+    const char* hl_env = getenv("HEADLESS");
+    if (!hl_env) hl_env = getenv("PS3RECOMP_D3D12_HEADLESS");
+    const int headless = (hl_env && *hl_env && *hl_env != '0');
+    if (!headless)
+        SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
     return CreateWindowExA(
-        0, "ps3recomp_d3d12",
+        headless ? WS_EX_TOOLWINDOW : 0, "ps3recomp_d3d12",
         title ? title : "ps3recomp (D3D12)",
-        WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+        WS_OVERLAPPEDWINDOW | (headless ? 0 : WS_VISIBLE),
         CW_USEDEFAULT, CW_USEDEFAULT,
         wr.right - wr.left, wr.bottom - wr.top,
         NULL, NULL, GetModuleHandle(NULL), NULL);
@@ -2835,6 +2839,8 @@ static void compile_vp(void)
     pd.PS.pShaderBytecode = pb->lpVtbl->GetBufferPointer(pb); pd.PS.BytecodeLength = pb->lpVtbl->GetBufferSize(pb);
     pd.InputLayout.pInputElementDescs = il; pd.InputLayout.NumElements = 16;
     pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    { static int _dc = -1; if (_dc < 0) { const char* e = getenv("DEPTH_CLIP"); _dc = (e && *e == '0') ? 0 : 1; }
+      pd.RasterizerState.DepthClipEnable = _dc ? TRUE : FALSE; }
     pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
     pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
     pd.SampleMask = UINT_MAX;
@@ -4962,6 +4968,8 @@ static ID3D12PipelineState* vp_get_fp_pso_impl(int vs_idx, u32 fp_addr, u32 blen
     pd.PS.BytecodeLength  = pb->lpVtbl->GetBufferSize(pb);
     pd.InputLayout.pInputElementDescs = il; pd.InputLayout.NumElements = 16;
     pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    { static int _dc = -1; if (_dc < 0) { const char* e = getenv("DEPTH_CLIP"); _dc = (e && *e == '0') ? 0 : 1; }
+      pd.RasterizerState.DepthClipEnable = _dc ? TRUE : FALSE; }
     /* Guest face culling. CULL_OFF=1 forces double-sided, the old
      * unconditional behaviour -- geometry that vanishes under culling is a
      * winding/front-face problem, not a missing draw. */
@@ -11537,6 +11545,18 @@ skip_dump_consider: ;
                 DeleteFileA(bs_req);
                 fprintf(stderr, "[BENCH] shot frame %llu (%u draws) -> %s%c", (unsigned long long)s_d3d.frame_count,
                         (unsigned)s_dbg_last_draws, bs_bmp, 10);
+            } }
+        /* CAP_REQ=<request file>: on-demand full RSX_CAP (backbuffer + offscreen RTs + shaders + manifest) */
+        static int cr = -1, cr_idx = 300; static char cr_req[400]; static DWORD cr_last = 0;
+        if (cr < 0) { const char* e = getenv("CAP_REQ"); cr = (e && *e) ? 1 : 0;
+                      if (cr) snprintf(cr_req, sizeof cr_req, "%s", e); }
+        if (cr && bs_now - cr_last >= 250 && f9_left == 0 && !s_cp_pending && !s_cp_armed && !s_cp_active) {
+            cr_last = bs_now;
+            if (GetFileAttributesA(cr_req) != INVALID_FILE_ATTRIBUTES) {
+                DeleteFileA(cr_req);
+                fprintf(stderr, "[RSXCAP] CAP_REQ capturing frame %llu (%u draws) -> frame_%02u%c",
+                        (unsigned long long)s_d3d.frame_count, (unsigned)s_dbg_last_draws, (unsigned)cr_idx, 10);
+                rsx_capture_frame(fi, s_dbg_last_draws, (u32)cr_idx++);
             } } }
       if (f9_left > 0 && s_dbg_last_draws >= 500 && !s_cp_armed && !s_cp_active) {
           fprintf(stderr, "[RSXCAP] capturing frame %u (%u draws) -> rsxcap/frame_%02u%c",

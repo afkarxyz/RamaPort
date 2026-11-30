@@ -68,6 +68,7 @@ int      ppu_run(uint32_t entry_opd, uint32_t stack_top);
  * into guest RAM and register their exports. stubs.cpp has the empty version
  * a game with no lifted PRX wants. */
 void     ps3_load_prx_modules(void);
+void     ramaport_post_hle_init(void);
 
 extern const char* ppu_vfs_root;              /* host dir the PS3 mount points map into */
 
@@ -193,14 +194,22 @@ static DWORD WINAPI frame_clock(LPVOID)
 
     unsigned  last_flip = 0;
     ULONGLONG start_tick = GetTickCount64();
+#ifdef _WIN32
+    LARGE_INTEGER qpc_freq, qpc_now;
+    QueryPerformanceFrequency(&qpc_freq);
+    QueryPerformanceCounter(&qpc_now);
+    LONGLONG tick_step = qpc_freq.QuadPart / 60;
+    LONGLONG next_qpc  = qpc_now.QuadPart;
+#else
     ULONGLONG next_tick = start_tick;
+#endif
     int boot_dump_done = (getenv("RAMAPORT_BOOT_DUMP") && atoi(getenv("RAMAPORT_BOOT_DUMP")) > 0) ? 0 : 2;
 
     for (;;) {
 #ifdef _WIN32
-        cellGcm_fifo_kick_wait(4);
+        cellGcm_fifo_kick_wait(1);
 #else
-        Sleep(4);
+        Sleep(1);
 #endif
         ULONGLONG now = GetTickCount64();
         if (boot_dump_done == 0 && (now - start_tick) >= 4000) {
@@ -213,7 +222,12 @@ static DWORD WINAPI frame_clock(LPVOID)
         }
 
         int fired = 0;
+#ifdef _WIN32
+        QueryPerformanceCounter(&qpc_now);
+        while ((qpc_now.QuadPart - next_qpc) >= 0 && fired < 240) {
+#else
         while ((long long)(now - next_tick) >= 0 && fired < 240) {
+#endif
             cellGcmTickVBlank();
             cellGcmTickFlip();
             /* Present a pending flip BEFORE draining any further. The flip
@@ -229,10 +243,18 @@ static DWORD WINAPI frame_clock(LPVOID)
              * labels the game's per-frame logic blocks on, so it has to keep
              * advancing at 60 Hz even while present() throttles. */
             if (rsx_ok) cellGcm_rsx_process_fifo();
+#ifdef _WIN32
+            next_qpc += tick_step;       /* exact 60.00 Hz */
+#else
             next_tick += 16;             /* ~60 Hz */
+#endif
             fired++;
         }
-        if (fired >= 240) next_tick = now;   /* fell too far behind -- resync */
+#ifdef _WIN32
+        if (fired >= 240) next_qpc = qpc_now.QuadPart;   /* fell too far behind -- resync */
+#else
+        if (fired >= 240) next_tick = now;               /* fell too far behind -- resync */
+#endif
 
         /* Drain at the outer cadence too, not only on the 16 ms tick: titles
          * fence every render pass on a label the drain writes, and one wave of
@@ -390,6 +412,27 @@ int main(int argc, char** argv)
         _putenv("VP_NOFIXPROJ=1");
     if (!getenv("SPURS_APPEND_CHAIN"))
         _putenv("SPURS_APPEND_CHAIN=1");
+    /* Disable inFamous-specific renderer workarounds that hijack 2-insn shaders
+     * or scan 4 MB of guest heap every frame. */
+    if (!getenv("LOD_SKY_ONLY"))
+        _putenv("LOD_SKY_ONLY=0");
+    if (!getenv("LOD_DIST_SCALE"))
+        _putenv("LOD_DIST_SCALE=1");
+    if (!getenv("CULL_VP_SCALE"))
+        _putenv("CULL_VP_SCALE=0");
+    if (!getenv("GCM_REF_GAP_US"))
+        _putenv("GCM_REF_GAP_US=10");
+    if (!getenv("PS3_TITLE"))
+        _putenv("PS3_TITLE=Cars: Race-O-Rama");
+    if (const char* vs = getenv("RAMAPORT_VSYNC"); vs && !getenv("PRESENT_VSYNC")) {
+        _putenv((*vs == '1') ? "PRESENT_VSYNC=1" : "PRESENT_VSYNC=0");
+    }
+    if (const char* rw = getenv("RAMAPORT_WIDTH"); rw && !getenv("RES_SCALE") && !getenv("HEADLESS")) {
+        int w = atoi(rw);
+        if (w >= 3840)      _putenv("RES_SCALE=3.0");
+        else if (w >= 2560) _putenv("RES_SCALE=2.0");
+        else if (w >= 1920) _putenv("RES_SCALE=1.5");
+    }
 #endif
 
     printf("=== ps3recomp game runner ===\n");
@@ -412,6 +455,7 @@ int main(int argc, char** argv)
     ppu_recomp_register();   /* lifted function table -> address map */
     ps3_load_prx_modules();  /* this game's lifted system PRX, if it has any */
     ppu_hle_init();          /* firmware import NID -> HLE handlers */
+    ramaport_post_hle_init();/* title-specific HLE hooks (e.g. 60 FPS unlock) */
     ppu_sysprx_register();   /* boot-critical CRT */
     ppu_fs_register();       /* cellFs over the game directory */
     lv2_init_syscalls();     /* the lv2 syscall table */

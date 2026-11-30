@@ -474,6 +474,8 @@ int main(int argc, char** argv)
      * from its temporary init context (0x00A0E62C, callback=NULL) to the default
      * recycling ring. Without repointing gCellGcmCurrentContext, the FIFO hits
      * end after ~20s of 3D rendering and stalls on a NULL callback. */
+    if (!getenv("RAMAPORT_SKIP_INTRO"))
+        _putenv("RAMAPORT_SKIP_INTRO=1");
     if (!getenv("GCM_DEFAULT_CTX_REPOINT"))
         _putenv("GCM_DEFAULT_CTX_REPOINT=1");
     /* Full-resolution GPU readback is a diagnostic, including on the 60 Hz path. */

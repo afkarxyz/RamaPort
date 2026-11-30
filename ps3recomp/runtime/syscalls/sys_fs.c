@@ -32,6 +32,7 @@ sys_fs_dir_info g_sys_fs_dirs[SYS_FS_DIR_MAX];
 char            g_sys_fs_root[512] = ".";
 
 /* ISO9660 streaming VFS bridge (implemented in runtime/ppu/ppu_fs.cpp) */
+extern int     ps3_fs_skip_intro_logo(const char* gpath);
 extern int     ps3_iso_open(const char* gpath, int* out_handle);
 extern size_t  ps3_iso_read(int handle, void* dst, size_t size);
 extern int64_t ps3_iso_lseek(int handle, int64_t offset, int origin);
@@ -290,6 +291,10 @@ int64_t sys_fs_open(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_EINVAL;
 
     const char* ps3_path = (const char*)vm_to_host(path_addr);
+    if (ps3_fs_skip_intro_logo(ps3_path)) {
+        fprintf(stderr, "[sys_fs] skipping intro logo: %s\n", ps3_path);
+        return (int64_t)(int32_t)CELL_ENOENT;
+    }
     char host_path[1024];
     sys_fs_translate_path(ps3_path, host_path, sizeof(host_path));
 
@@ -726,6 +731,9 @@ int64_t sys_fs_stat(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_EINVAL;
 
     const char* ps3_path = (const char*)vm_to_host(path_addr);
+    if (ps3_fs_skip_intro_logo(ps3_path)) {
+        return (int64_t)(int32_t)CELL_ENOENT;
+    }
     {
         uint64_t isz = 0; int idir = 0;
         if (ps3_iso_stat(ps3_path, &isz, &idir) == 0) {

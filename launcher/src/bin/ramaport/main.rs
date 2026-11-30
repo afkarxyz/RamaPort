@@ -141,7 +141,7 @@ impl Default for Settings {
             depth_blur: true,
             mipmaps: true,
             perf_hud: true,
-            skip_intro: false,
+            skip_intro: true,
             fov: "1.00".to_owned(),
             vibration: 100,
             volume: 100,

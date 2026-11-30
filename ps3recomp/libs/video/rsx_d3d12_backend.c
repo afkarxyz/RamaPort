@@ -1357,11 +1357,16 @@ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 static HWND create_window(u32 width, u32 height, const char* title)
 {
+    HINSTANCE hinst = GetModuleHandle(NULL);
     WNDCLASSEXA wc = {0};
     wc.cbSize = sizeof(wc);
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = d3d12_wndproc;
-    wc.hInstance = GetModuleHandle(NULL);
+    wc.hInstance = hinst;
+    wc.hIcon = (HICON)LoadImageA(hinst, MAKEINTRESOURCEA(1), IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR);
+    wc.hIconSm = (HICON)LoadImageA(hinst, MAKEINTRESOURCEA(1), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
     wc.lpszClassName = "ps3recomp_d3d12";
     RegisterClassExA(&wc);

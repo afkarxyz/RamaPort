@@ -159,6 +159,12 @@ if(PORT_ENABLE_SPU)
     endif()
 endif()
 
+set(WIN32_ICON_RC "")
+if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ramaport.rc")
+    enable_language(RC)
+    set(WIN32_ICON_RC "${CMAKE_CURRENT_SOURCE_DIR}/ramaport.rc")
+endif()
+
 add_executable(${PROJECT_NAME}
     main.cpp
     stubs.cpp
@@ -166,6 +172,7 @@ add_executable(${PROJECT_NAME}
     ${HLE_NID_TABLE}
     ${RECOMP_SOURCES}
     ${SPU_SOURCES}
+    ${WIN32_ICON_RC}
 )
 
 # The lifted SPU sources use bare #include "spu_context.h". Scope that include

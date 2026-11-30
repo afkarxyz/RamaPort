@@ -269,6 +269,11 @@ impl App {
             ToastNotice { id: 1, title, detail, error: true }
         });
         let slots = discover_save_slots();
+        let unlocked_trophies = slots
+            .iter()
+            .find(|s| s.id == settings.save_slot)
+            .map(|s| read_unlocked_trophies(&trophies_dir_for_slot(s)))
+            .unwrap_or_default();
         Self {
             handle,
             window,
@@ -288,7 +293,7 @@ impl App {
             slots,
             trophies: None,
             trophies_source: String::new(),
-            unlocked_trophies: HashSet::new(),
+            unlocked_trophies,
             trophy_table: TableState::new().key("trophies"),
             toast,
             toast_seq: 1,
@@ -396,9 +401,19 @@ impl App {
     fn select_slot(&mut self, id: &str) {
         self.settings.save_slot = id.to_owned();
         let _ = self.settings.save(&self.settings_path);
+        self.refresh_unlocked_trophies();
         let label = self.slots.iter().find(|s| s.id == id).map_or(id, |s| s.label.as_str());
         self.status = format!("Active Save: {label}");
         self.error = false;
+    }
+
+    fn refresh_unlocked_trophies(&mut self) {
+        self.unlocked_trophies = self
+            .slots
+            .iter()
+            .find(|s| s.id == self.settings.save_slot)
+            .map(|s| read_unlocked_trophies(&trophies_dir_for_slot(s)))
+            .unwrap_or_default();
     }
 
     fn open_log(&mut self) {
@@ -433,6 +448,7 @@ impl App {
     }
 
     fn load_trophies(&mut self) {
+        self.refresh_unlocked_trophies();
         let src = self.settings.game_dir.trim().to_owned();
         if src == self.trophies_source && matches!(self.trophies, Some(Ok(_))) {
             return;
@@ -464,6 +480,7 @@ impl App {
         if !self.slots.iter().any(|s| s.id == self.settings.save_slot) {
             self.settings.save_slot = "default".to_owned();
         }
+        self.refresh_unlocked_trophies();
     }
 
     fn import_save_folder(&mut self) {
@@ -786,13 +803,22 @@ impl App {
         if let Some(slot) = self.slots.iter().find(|s| s.id == self.settings.save_slot)
             && slot.id != "default"
         {
-            if slot.builtin && !slot.root.join("BLUS30319-0").join("0_DATA.DAT").is_file()
+            if slot.builtin
                 && let Some(tpl) = builtin_save_template()
             {
-                let _ = copy_save_dir(&tpl, &slot.root.join("BLUS30319-0"));
+                if !slot.root.join("BLUS30319-0").join("0_DATA.DAT").is_file() {
+                    let _ = copy_save_dir(&tpl, &slot.root.join("BLUS30319-0"));
+                }
+                if !slot.root.join("NPWR00798.json").is_file()
+                    && let Some(tpl_trophy) = tpl.parent().map(|p| p.join("NPWR00798.json"))
+                    && tpl_trophy.is_file()
+                {
+                    let _ = fs::copy(&tpl_trophy, slot.root.join("NPWR00798.json"));
+                }
             }
             let _ = fs::create_dir_all(&slot.root);
             cmd.env("SAVEDATA_ROOT", &slot.root);
+            cmd.env("TROPHY_ROOT", &slot.root);
         }
         if let Some(iso) = &iso_path {
             cmd.env("PS3_ISO_PATH", iso);
@@ -836,6 +862,7 @@ impl App {
                                 app.stopping = false;
                                 app.status = "Ready to Play".to_owned();
                                 app.error = false;
+                                app.refresh_unlocked_trophies();
                                 if let Ok(st) = res
                                     && !st.success()
                                     && !stopped
@@ -1072,6 +1099,35 @@ fn read_sfo_summary(save_dir: &Path) -> Option<String> {
     }
 }
 
+fn trophies_dir_for_slot(slot: &SaveSlot) -> PathBuf {
+    if slot.id == "default" {
+        if let Some(exe) = find_game_exe()
+            && let Some(dir) = exe.parent()
+        {
+            return dir.join("gamedata").join("trophies");
+        }
+        return profile_dir().join("trophies");
+    }
+    slot.root.clone()
+}
+
+fn read_unlocked_trophies(dir: &Path) -> HashSet<u32> {
+    let mut out = HashSet::new();
+    let Ok(raw) = fs::read_to_string(dir.join("NPWR00798.json")) else {
+        return out;
+    };
+    for line in raw.lines() {
+        if let Some(pos) = line.find("\"id\":") {
+            let rest = line[pos + 5..].trim_start();
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(id) = digits.parse::<u32>() {
+                out.insert(id);
+            }
+        }
+    }
+    out
+}
+
 fn builtin_save_template() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(exe) = find_game_exe()
@@ -1114,6 +1170,13 @@ fn discover_save_slots() -> Vec<SaveSlot> {
         let save_dir = root.join("BLUS30319-0");
         if !save_dir.join("0_DATA.DAT").is_file() {
             let _ = copy_save_dir(&tpl, &save_dir);
+        }
+        if !root.join("NPWR00798.json").is_file()
+            && let Some(tpl_trophy) = tpl.parent().map(|p| p.join("NPWR00798.json"))
+            && tpl_trophy.is_file()
+        {
+            let _ = fs::create_dir_all(&root);
+            let _ = fs::copy(&tpl_trophy, root.join("NPWR00798.json"));
         }
         slots.push(SaveSlot {
             id: "builtin_100".to_owned(),

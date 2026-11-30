@@ -63,8 +63,22 @@ static TrophyHandle  s_handles[SCE_NP_TROPHY_MAX_HANDLES + 1];
  * Persistent storage helpers
  * -----------------------------------------------------------------------*/
 
+static void trophy_apply_env_root(void)
+{
+    static int s_checked = 0;
+    if (s_checked) return;
+    s_checked = 1;
+    const char* env = getenv("TROPHY_ROOT");
+    if (env && *env) {
+        strncpy(s_storage_path, env, sizeof(s_storage_path) - 1);
+        s_storage_path[sizeof(s_storage_path) - 1] = '\0';
+        printf("[sceNpTrophy] TROPHY_ROOT=%s\n", s_storage_path);
+    }
+}
+
 static void trophy_ensure_dir(void)
 {
+    trophy_apply_env_root();
     char tmp[512];
     char* p;
 
@@ -85,6 +99,7 @@ static void trophy_ensure_dir(void)
 static void trophy_get_filepath(const SceNpCommunicationId* commId,
                                  char* buf, size_t bufsize)
 {
+    trophy_apply_env_root();
     snprintf(buf, bufsize, "%s/%s.json", s_storage_path, commId->data);
 }
 

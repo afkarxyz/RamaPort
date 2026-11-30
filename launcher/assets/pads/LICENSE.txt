@@ -1,0 +1,5 @@
+Controller button icons used in the RamaPort launcher Controls tab.
+The controllers themselves are the trademarks of their respective makers.
+
+icons: Input Prompts 1.5 by Kenney (www.kenney.nl), https://kenney.nl/assets/input-prompts,
+Creative Commons Zero, CC0 1.0.

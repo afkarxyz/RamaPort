@@ -1,4 +1,4 @@
-//! RamaPort's controls, built from the vendored Astryx (`astryx/`, never edited here).
+//! The launcher's controls, built from the vendored Astryx (`astryx/`, never edited here).
 //!
 //! Screens use these and Astryx's components; only Astryx builds on Rune Kit. The look is
 //! Astryx's Neutral preset in its dark mode.
@@ -162,8 +162,18 @@ pub fn text_input<S: 'static>(
         .key(key.to_owned())
 }
 
+/// The Astryx spinner, for work without a known end.
+pub fn loader(k: &Kit, key: &str, size: f32) -> El {
+    astryx::Spinner::new().size(size).build(k).key(key.to_owned())
+}
+
 pub fn v_divider(k: &Kit) -> El {
     astryx::Divider::vertical().build(k)
+}
+
+/// The success status badge, for the save in use.
+pub fn active_badge(k: &Kit, label: &str) -> El {
+    astryx::status_badge(k, &astryx::icons::CHECK, label, Some(k.c.success))
 }
 
 /// A page's scrolling body, its edges fading, with the Astryx scroll thumb.

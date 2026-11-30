@@ -524,9 +524,39 @@ static inline u128 spu_fma(u128 a, u128 b, u128 c)  { return spu__fst(_mm_fmadd_
 static inline u128 spu_fms(u128 a, u128 b, u128 c)  { return spu__fst(_mm_fmsub_ps (spu__xfq(spu__fld(a)), spu__xfq(spu__fld(b)), spu__xfq(spu__fld(c)))); }
 static inline u128 spu_fnms(u128 a, u128 b, u128 c) { return spu__fst(_mm_fnmadd_ps(spu__xfq(spu__fld(a)), spu__xfq(spu__fld(b)), spu__xfq(spu__fld(c)))); }
 #else
-static inline u128 spu_fma(u128 a, u128 b, u128 c)  { u128 r; a=spu__fst(spu__xfq(spu__fld(a))); b=spu__fst(spu__xfq(spu__fld(b))); c=spu__fst(spu__xfq(spu__fld(c))); for(int i=0;i<4;i++) r._f32[i]=fmaf(a._f32[i], b._f32[i], c._f32[i]); return r; }
-static inline u128 spu_fms(u128 a, u128 b, u128 c)  { u128 r; a=spu__fst(spu__xfq(spu__fld(a))); b=spu__fst(spu__xfq(spu__fld(b))); c=spu__fst(spu__xfq(spu__fld(c))); for(int i=0;i<4;i++) r._f32[i]=fmaf(a._f32[i], b._f32[i], -c._f32[i]); return r; }
-static inline u128 spu_fnms(u128 a, u128 b, u128 c) { u128 r; a=spu__fst(spu__xfq(spu__fld(a))); b=spu__fst(spu__xfq(spu__fld(b))); c=spu__fst(spu__xfq(spu__fld(c))); for(int i=0;i<4;i++) r._f32[i]=fmaf(a._f32[i], -b._f32[i], c._f32[i]); return r; }
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+#include <immintrin.h>
+__attribute__((target("fma")))
+static __m128 spu__hardware_fma(__m128 a, __m128 b, __m128 c)
+{
+    return _mm_fmadd_ps(a, b, c);
+}
+#endif
+static inline u128 spu__fused(__m128 a, __m128 b, __m128 c)
+{
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+    if (__builtin_cpu_supports("fma"))
+        return spu__fst(spu__hardware_fma(a, b, c));
+#endif
+    u128 x = spu__fst(a), y = spu__fst(b), z = spu__fst(c), result;
+    for (int i = 0; i < 4; ++i)
+        result._f32[i] = fmaf(x._f32[i], y._f32[i], z._f32[i]);
+    return result;
+}
+static inline u128 spu_fma(u128 a, u128 b, u128 c)
+{
+    return spu__fused(spu__xfq(spu__fld(a)), spu__xfq(spu__fld(b)), spu__xfq(spu__fld(c)));
+}
+static inline u128 spu_fms(u128 a, u128 b, u128 c)
+{
+    return spu__fused(spu__xfq(spu__fld(a)), spu__xfq(spu__fld(b)),
+                      _mm_xor_ps(spu__xfq(spu__fld(c)), _mm_set1_ps(-0.0f)));
+}
+static inline u128 spu_fnms(u128 a, u128 b, u128 c)
+{
+    return spu__fused(spu__xfq(spu__fld(a)), _mm_xor_ps(spu__xfq(spu__fld(b)), _mm_set1_ps(-0.0f)),
+                      spu__xfq(spu__fld(c)));
+}
 #endif
 #else
 #define SPU__FSIMD 0

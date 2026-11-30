@@ -46,10 +46,16 @@ uint64_t spu_workload_fingerprint(const void* data, size_t n)
 #endif
 
 typedef struct {
+    uint32_t size;
+    uint8_t bytes[];
+} spu_job_image;
+
+typedef struct {
     uint64_t            fp;
     spu_lifted_entry_fn fn;
     int                 image_id;
     const char*         name;
+    spu_job_image*      job_image;
 } spu_workload_entry;
 
 static spu_workload_entry s_registry[SPU_WORKLOAD_MAX];
@@ -829,11 +835,40 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
 {
     if (!image || image_size == 0) return 0;
 
-    uint64_t fp = spu_workload_fingerprint(image, image_size);
-    spu_lifted_entry_fn fn = NULL;
-    int image_id = 0;
-    for (unsigned i = 0; i < s_registry_count; i++)
-        if (s_registry[i].fp == fp) { fn = s_registry[i].fn; image_id = s_registry[i].image_id; break; }
+    /* A frame can submit hundreds of jobs running the same program. A byte
+     * comparison with the registered copy is cheaper than hashing the entire
+     * image on each dispatch and still detects changes at the same guest EA. */
+    spu_workload_entry* entry = NULL;
+    uint64_t fp = 0;
+    for (unsigned i = 0; i < s_registry_count; ++i) {
+        spu_job_image* known = __atomic_load_n(&s_registry[i].job_image, __ATOMIC_ACQUIRE);
+        if (known && known->size == image_size && !memcmp(known->bytes, image, image_size)) {
+            entry = &s_registry[i];
+            break;
+        }
+    }
+    if (!entry) {
+        fp = spu_workload_fingerprint(image, image_size);
+        for (unsigned i = 0; i < s_registry_count; ++i) {
+            if (s_registry[i].fp != fp) continue;
+            entry = &s_registry[i];
+            if (image_size <= SPU_LS_SIZE) {
+                spu_job_image* copy = malloc(sizeof(*copy) + image_size);
+                if (copy) {
+                    copy->size = image_size;
+                    memcpy(copy->bytes, image, image_size);
+                    spu_job_image* empty = NULL;
+                    if (!__atomic_compare_exchange_n(&entry->job_image, &empty, copy, 0,
+                                                     __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+                        free(copy);
+                }
+            }
+            break;
+        }
+    }
+    spu_lifted_entry_fn fn = entry ? entry->fn : NULL;
+    int image_id = entry ? entry->image_id : 0;
+    if (entry) fp = entry->fp;
     if (!fn) {
         /* Capped: an unlifted job a title dispatches every frame (Tornado
          * Outbreak's Wwise audio jobs) wrote 2 GB of these in three minutes,

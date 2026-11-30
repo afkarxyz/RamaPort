@@ -5498,8 +5498,14 @@ static void jc_execute(u32 entry_ea, u32* cur_pc_io, u32 jc_ea, u32 size_desc)
      * the PPU appends new jobs by overwriting that END word and calling
      * cellSpursRunJobChain. Resume from *cur_pc_io if it was overwritten;
      * otherwise (static chain reused from entry_ea) restart at entry_ea. */
-    u32 pc = (cur_pc_io && *cur_pc_io && (vm_read64(*cur_pc_io) & 127ull) != (7ull | (15ull << 3)))
-             ? *cur_pc_io : entry_ea;
+    static int append_only = -1;
+    if (append_only < 0) {
+        const char* value = getenv("SPURS_APPEND_CHAIN");
+        append_only = value && *value == '1';
+    }
+    u32 pc = entry_ea;
+    if (cur_pc_io && *cur_pc_io && (append_only || (vm_read64(*cur_pc_io) & 127ull) != 127))
+        pc = *cur_pc_io;
     u32 ret_pc = 0;
     int jobs = 0;
     /* Bound IDLE steps, not total steps. A SPURS job chain is frequently a
@@ -5510,14 +5516,24 @@ static void jc_execute(u32 entry_ea, u32* cur_pc_io, u32 jc_ea, u32 size_desc)
      * a malformed chain is spinning through commands WITHOUT running a job, so
      * count that instead and reset it whenever real work happens. */
     int idle = 0;
+    u64 next_link = 0;
     for (;; idle++) {
         if (idle > 4096) break;
-        u64 cmd = vm_read64(pc);
+        u64 cmd = next_link ? next_link : vm_read64(pc);
+        next_link = 0;
         u32 op  = (u32)(cmd & 7);
         u32 ext = (u32)(cmd & 127);
 
         if (cmd != 0 && op == 0) {                    /* JOB */
             { extern u32 g_spurs_job_ls_handle; g_spurs_job_ls_handle = jc_ea; }
+            /* The completion job can release the memory containing the NEXT
+             * that follows it. Latch that published link before signalling
+             * the producer, as the SPURS command fetcher does. Leave an END
+             * live so a producer can still append at the current tail. */
+            if (append_only) {
+                u64 following = vm_read64(pc + 8);
+                if ((following & 7) == 3) next_link = following;
+            }
             jc_run_one_job((u32)(cmd & ~7ull), jobs++, size_desc);
             idle = 0;                    /* real work: the chain is healthy */
             /* Signal per JOB, not per lap. The application waits once for each
@@ -5620,9 +5636,17 @@ static s32 jc_start(u64 jc_ea, const char* who)
         if (s_off || !s_jobchains[i].entry_ea) return CELL_OK;
         /* Coalesce: a chain already being walked must not start twice. */
         if (_InterlockedCompareExchange(&s_jobchains[i].running, 1, 0) == 0) {
+#ifdef _WIN32
+            /* A render pass can kick the chain for each group of geometry jobs. */
+            if (!QueueUserWorkItem(jc_thread, (LPVOID)(intptr_t)i, WT_EXECUTELONGFUNCTION)) {
+                _InterlockedExchange(&s_jobchains[i].running, 0);
+                return CELL_SPURS_TASK_ERROR_AGAIN;
+            }
+#else
             HANDLE th = CreateThread(NULL, 1u << 20, jc_thread, (LPVOID)(intptr_t)i, 0, NULL);
             if (th) CloseHandle(th);
             else s_jobchains[i].running = 0;
+#endif
         }
         return CELL_OK;
     }

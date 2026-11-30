@@ -92,6 +92,9 @@ uint64_t ppu_guest_call(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t,
 
 /* The GCM half of the frame clock. */
 void     cellGcmTickVBlank(void);
+#ifdef _WIN32
+void     cellGcm_fifo_kick_wait(unsigned ms);
+#endif
 void     cellGcmTickFlip(void);
 int      cellGcm_take_flip_pending(void);
 void     cellGcm_rsx_process_fifo(void);      /* drain get -> put */
@@ -194,7 +197,11 @@ static DWORD WINAPI frame_clock(LPVOID)
     int boot_dump_done = (getenv("RAMAPORT_BOOT_DUMP") && atoi(getenv("RAMAPORT_BOOT_DUMP")) > 0) ? 0 : 2;
 
     for (;;) {
+#ifdef _WIN32
+        cellGcm_fifo_kick_wait(4);
+#else
         Sleep(4);
+#endif
         ULONGLONG now = GetTickCount64();
         if (boot_dump_done == 0 && (now - start_tick) >= 4000) {
             boot_dump_done = 1;
@@ -376,6 +383,13 @@ int main(int argc, char** argv)
      * end after ~20s of 3D rendering and stalls on a NULL callback. */
     if (!getenv("GCM_DEFAULT_CTX_REPOINT"))
         _putenv("GCM_DEFAULT_CTX_REPOINT=1");
+    if (!getenv("GCM_FIFO_FRAGMENTS"))
+        _putenv("GCM_FIFO_FRAGMENTS=1");
+    /* The game supplies its own camera constants, including negative c0.x. */
+    if (!getenv("VP_NOFIXPROJ") && !getenv("VP_FIXPROJ"))
+        _putenv("VP_NOFIXPROJ=1");
+    if (!getenv("SPURS_APPEND_CHAIN"))
+        _putenv("SPURS_APPEND_CHAIN=1");
 #endif
 
     printf("=== ps3recomp game runner ===\n");

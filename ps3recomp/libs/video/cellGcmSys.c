@@ -21,6 +21,9 @@
 /* Guest EA of the GCM context (begin/end/current/callback) the title writes its
  * command stream into; recorded by cellGcmSetupContext, drained by the RSX. */
 static u32 s_gcm_context_ea = 0;
+enum { GCM_FRAGMENT_SIZE = 32 * 1024, GCM_FIRST_RESERVED = 4096 };
+static u32 s_default_fragments;
+static u32 s_fifo_getoff;
 #include <stdio.h>
 #include <string.h>
 #include <time.h>   /* v50 semaphore acquire timeout */
@@ -517,11 +520,21 @@ u32 cellGcmSetupContext(u32 ctx_out_addr, u32 cmdSize, u32 ioSize, u32 ioAddress
     cellGcmInit(cmdSize, ioSize, ioAddress);
 
     u32 cmdbuf = ioAddress;                 /* FIFO lives at the IO region start */
+    const char* fragments = getenv("GCM_FIFO_FRAGMENTS");
+    s_default_fragments = fragments && *fragments == '1' ? cmdSize / GCM_FRAGMENT_SIZE : 0;
+    if (s_default_fragments < 2) s_default_fragments = 0;
+    u32 first = cmdbuf + (s_default_fragments ? GCM_FIRST_RESERVED : 0);
+    u32 end = cmdbuf + (s_default_fragments ? GCM_FRAGMENT_SIZE - 4 : cmdSize);
+    if (s_default_fragments && gwrite32) {
+        s_fifo_getoff = GCM_FIRST_RESERVED;
+        gwrite32(GCM_CONTROL_GUEST_ADDR, GCM_FIRST_RESERVED);
+        gwrite32(GCM_CONTROL_GUEST_ADDR + 4, GCM_FIRST_RESERVED);
+    }
     u32 cdata  = galloc ? galloc(16, 16) : 0;
     if (cdata && gwrite32) {
-        gwrite32(cdata + 0x0, cmdbuf);              /* begin   */
-        gwrite32(cdata + 0x4, cmdbuf + cmdSize);    /* end     */
-        gwrite32(cdata + 0x8, cmdbuf);              /* current */
+        gwrite32(cdata + 0x0, first);              /* begin   */
+        gwrite32(cdata + 0x4, end);    /* end     */
+        gwrite32(cdata + 0x8, first);              /* current */
         /* Command-buffer-full callback: a guest OPD {func, toc} routed to
          * hle_gcm_callback -> cellGcm_fifo_recycle. Without a real callback the
          * ring never recycles and the FIFO wedges once `current` reaches `end`. */
@@ -668,7 +681,6 @@ static atomic_flag s_gcm_pumping = ATOMIC_FLAG_INIT;
 
 /* Called by the vblank ticker thread. NO guest code -- advance the vblank count
  * and mark a vblank+flip tick pending for the main thread to deliver. */
-static u32 s_fifo_getoff;   /* tentative: defined below */
 
 void cellGcm_request_tick(void)
 {
@@ -847,7 +859,6 @@ static u32 s_sema_offset = 0;   /* NV406E semaphore offset (label window) */
  * this is the amount of already-consumed head room it gets. */
 #define GCM_RECYCLE_MARGIN 0x20000u
 static u32 gcm_ea2io(u32 ea);   /* defined with the wrap callback below */
-static u32 s_fifo_getoff  = 0;
 static u32 s_last_ring_off = 0;   /* last offset the walker actually consumed */
 static u32 s_fifo_calloff = 0;
 
@@ -1943,7 +1954,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                           jts_get = 0xFFFFFFFFu;
                           continue;
                       }
-                      if (now_us - jts_t0_us < jts_tmo_us) {
+                      if (s_default_fragments || now_us - jts_t0_us < jts_tmo_us) {
                           why = "jts-wait";
                           break;
                       }
@@ -2640,6 +2651,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
      * does, rather than tracking a second copy of the ring's geometry. */
     if (s_gcm_ctx_out_ea) {
         u32 ctx = vm_read32(s_gcm_ctx_out_ea);
+        /* The producer owns fragment transitions through its reserve callback. */
+        if (s_default_fragments && ctx == s_gcm_context_ea) ctx = 0;
         u32 begin = ctx ? vm_read32(ctx + 0x0) : 0;
         u32 end   = ctx ? vm_read32(ctx + 0x4) : 0;
         u32 cur   = ctx ? vm_read32(ctx + 0x8) : 0;
@@ -2751,6 +2764,29 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
     if (!ctx_ea) return;
     u32 begin   = vm_read32(ctx_ea + 0x0);
     u32 current = vm_read32(ctx_ea + 0x8);
+    if (ctx_ea == s_gcm_context_ea && s_default_fragments) {
+        /* Publish the tail, then switch the producer to the next fragment.
+         * The SPU can still be filling holes in the submitted fragment. */
+        u32 base = s_config.ioAddress;
+        u32 next = ((begin - base) / GCM_FRAGMENT_SIZE + 1) % s_default_fragments;
+        u32 next_base = base + next * GCM_FRAGMENT_SIZE;
+        u32 next_begin = next_base + (next ? 0 : GCM_FIRST_RESERVED);
+        u32 next_end = next_base + GCM_FRAGMENT_SIZE - 4;
+        u32 next_io = gcm_ea2io(next_begin);
+        vm_write32(current, 0x20000000u | next_io);
+        atomic_thread_fence(memory_order_release);
+        vm_write32(GCM_CONTROL_GUEST_ADDR, gcm_ea2io(current));
+        u32 end_io = gcm_ea2io(next_end);
+        for (;;) {
+            u32 get = vm_read32(GCM_CONTROL_GUEST_ADDR + 4);
+            if (get < next_io || get > end_io) break;
+            Sleep(1);
+        }
+        vm_write32(ctx_ea, next_begin);
+        vm_write32(ctx_ea + 4, next_end);
+        vm_write32(ctx_ea + 8, next_begin);
+        return;
+    }
     if (current <= begin) return;                       /* nothing to recycle */
 
     if (getenv("CELLMARK_BLINKDBG"))
@@ -3029,7 +3065,7 @@ static int gcm_flip_into_fifo(u32 ctx, u32 bufferId)
      * it spins on `ref` for good. Safe when the walker has left the head of
      * the ring well behind, which is the region the guest writes next. */
     const u32 begin = vm_read32(ctx), io_begin = gcm_ea2io(begin);
-    if (end - (cur + 4) < GCM_FLIP_WRAP_BYTES && io_begin != 0xFFFFFFFFu &&
+    if ((!s_default_fragments || ctx != s_gcm_context_ea) && end - (cur + 4) < GCM_FLIP_WRAP_BYTES && io_begin != 0xFFFFFFFFu &&
         s_fifo_getoff >= io_begin + GCM_RECYCLE_MARGIN) {
         vm_write32(cur + 4, 0x20000000u | io_begin);   /* JUMP -> begin */
         vm_write32(ctx + 8, begin);
@@ -3074,6 +3110,10 @@ s32 cellGcmSetPrepareFlip(void* ctx, u32 bufferId)
     if (!s_display_buffer_set[bufferId])
         return CELL_GCM_ERROR_INVALID_VALUE;
 
+    if (s_default_fragments) {
+        /* RamaPort submits this index with SetFlipImmediate after the flush. */
+        return (s32)bufferId;
+    }
     printf("[cellGcmSys] SetPrepareFlip(bufferId=%u)\n", bufferId);
 
     s_current_display_buffer_id = bufferId;
@@ -3994,7 +4034,7 @@ u32 cellGcmGetDefaultSegmentWordSize(void)
 /* Immediate flip — perform flip right now */
 s32 cellGcmSetFlipImmediate(u32 bufferId)
 {
-    printf("[cellGcmSys] SetFlipImmediate(bufferId=%u)\n", bufferId);
+    if (s_default_fragments) return gcm_flip_request(bufferId, 0);
     return cellGcmSetFlipCommand(bufferId);
 }
 

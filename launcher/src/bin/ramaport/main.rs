@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod astryx;
+mod backdrops;
 mod icons;
 mod iso;
 mod kit;
@@ -12,10 +13,11 @@ use std::process::{Child, Command};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rune::{
-    Align, App as RuneApp, AppHandle, AppSpec, Cx, El, Image, ImageCache, SurfaceFit, TextEdit,
-    Transition, WindowHandle, WindowOptions, col, el, row, text,
+    Align, App as RuneApp, AppHandle, AppSpec, Cx, El, Image, ImageCache, Spring, SurfaceFit,
+    TextEdit, Transition, WindowHandle, WindowOptions, col, el, row, text,
 };
 
 use crate::astryx::{Kit, WindowButtons};
@@ -108,6 +110,11 @@ struct App {
     cache: Option<Arc<ImageCache>>,
     icon: Option<Image>,
     cover: Option<Image>,
+    backdrops: Vec<Image>,
+    backdrop_index: usize,
+    backdrop_seq: u64,
+    backdrop_gen: u64,
+    backdrop_timer_gen: u64,
     page: Page,
     settings: Settings,
     settings_path: PathBuf,
@@ -145,6 +152,11 @@ impl App {
             cache: None,
             icon: None,
             cover: None,
+            backdrops: Vec::new(),
+            backdrop_index: 0,
+            backdrop_seq: 0,
+            backdrop_gen: 0,
+            backdrop_timer_gen: 0,
             page: if smoke_page.as_deref() == Some("settings") { Page::Settings } else { Page::Garage },
             settings,
             settings_path,
@@ -172,8 +184,14 @@ impl App {
         let Some(cache) = self.cache.clone() else {
             return;
         };
+        self.backdrop_gen += 1;
+        self.backdrop_timer_gen += 1;
+        self.backdrops.clear();
+        self.backdrop_index = 0;
+
         let src = PathBuf::from(self.settings.game_dir.trim());
-        let (cover_bytes, icon_bytes) = if is_iso_file(&src) {
+        let is_iso = is_iso_file(&src);
+        let (cover_bytes, icon_bytes) = if is_iso {
             (
                 iso::read_file(&src, "PS3_GAME/PIC1.PNG").ok(),
                 iso::read_file(&src, "PS3_GAME/ICON0.PNG").ok(),
@@ -182,7 +200,7 @@ impl App {
             let ps3_game = if src.join("PS3_GAME").is_dir() {
                 src.join("PS3_GAME")
             } else {
-                src
+                src.clone()
             };
             (
                 fs::read(ps3_game.join("PIC1.PNG")).ok(),
@@ -191,6 +209,66 @@ impl App {
         };
         self.cover = cover_bytes.map(|b| cache.load(b));
         self.icon = icon_bytes.map(|b| cache.load(b));
+
+        if !src.as_os_str().is_empty() && (is_iso || src.is_dir()) {
+            let load_gen = self.backdrop_gen;
+            let handle = self.handle.clone();
+            let cache_dir = backdrops_cache_dir();
+            thread::spawn(move || {
+                let raw_list = backdrops::load_all_backdrops(&src, is_iso, &cache_dir);
+                let mut loaded = Vec::with_capacity(raw_list.len());
+                for bytes in raw_list {
+                    let img = cache.load(bytes);
+                    if img.wait().is_ok() {
+                        loaded.push(img);
+                    }
+                }
+                handle.update(move |app, tx| {
+                    if app.backdrop_gen != load_gen || loaded.is_empty() {
+                        return;
+                    }
+                    app.backdrops = loaded;
+                    let start = if std::env::var_os("RAMAPORT_SMOKE_PAGE").is_some() {
+                        0
+                    } else {
+                        random_backdrop_index(app.backdrops.len())
+                    };
+                    app.backdrop_index = start;
+                    app.cover = Some(app.backdrops[start].clone());
+                    app.backdrop_seq += 1;
+                    tx.animated();
+                    if app.backdrops.len() > 1 {
+                        app.schedule_backdrop_timer();
+                    }
+                });
+            });
+        }
+    }
+
+    fn schedule_backdrop_timer(&mut self) {
+        self.backdrop_timer_gen += 1;
+        let token = self.backdrop_timer_gen;
+        let handle = self.handle.clone();
+        let secs: u64 = std::env::var("RAMAPORT_BACKDROP_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&s| s >= 1)
+            .unwrap_or(4);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(secs));
+            handle.update(move |app, tx| {
+                if token != app.backdrop_timer_gen || app.backdrops.len() <= 1 {
+                    return;
+                }
+                if app.page == Page::Garage && !app.playing && !app.preparing {
+                    app.backdrop_index = (app.backdrop_index + 1) % app.backdrops.len();
+                    app.cover = Some(app.backdrops[app.backdrop_index].clone());
+                    app.backdrop_seq += 1;
+                    tx.animated();
+                }
+                app.schedule_backdrop_timer();
+            });
+        });
     }
 
     fn pick_iso(&mut self) {
@@ -310,6 +388,16 @@ impl App {
             .next()
             .unwrap_or("60");
         let mut cmd = Command::new(&game_exe);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+            // Keep the write end of the pipe in the launcher. Windows closes
+            // it on launcher exit, including exits that bypass Rust destructors.
+            cmd.creation_flags(CREATE_NO_WINDOW)
+                .stdin(std::process::Stdio::piped())
+                .env("RAMAPORT_LAUNCHER_PIPE", "1");
+        }
         cmd.arg(&eboot_elf)
             .env("PS3_VFS_ROOT", &vfs_root)
             .env("PS3_VERBOSE", "0")
@@ -442,6 +530,21 @@ fn is_valid_source(path: &Path) -> bool {
 
 fn iso_cache_dir() -> PathBuf {
     profile_dir().join("iso_cache").join("BLUS30319")
+}
+
+fn backdrops_cache_dir() -> PathBuf {
+    profile_dir().join("backdrops").join("BLUS30319")
+}
+
+fn random_backdrop_index(count: usize) -> usize {
+    if count <= 1 {
+        return 0;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as usize ^ (d.as_secs() as usize).wrapping_mul(2654435761))
+        .unwrap_or(0);
+    nanos % count
 }
 
 fn find_rpcs3_exe() -> Option<PathBuf> {
@@ -621,8 +724,24 @@ fn garage(app: &App, kit: &Kit) -> El {
             .min_h(0.0)
             .w_full()
             .fill(kit.c.bg_base)
-            .pixels_fit(cover.pixels(), SurfaceFit::Fill)
-            .surface_anchor(Align::Center, Align::End),
+            .transition(Transition::none())
+            .child(
+                el().key("garage-backdrop-stage")
+                    .absolute(0.0, 0.0)
+                    .w_full()
+                    .h_full()
+                    .dissolve()
+                    .child(
+                        el().key(format!("garage-bg-{}", app.backdrop_seq))
+                            .absolute(0.0, 0.0)
+                            .w_full()
+                            .h_full()
+                            .pixels_fit(cover.pixels(), SurfaceFit::Fill)
+                            .surface_anchor(Align::Center, Align::Center)
+                            .transition(Transition::opacity())
+                            .motion(Spring::new(0.65, 0.0)),
+                    ),
+            ),
         None => astryx::empty_page(
             kit,
             "welcome-page",

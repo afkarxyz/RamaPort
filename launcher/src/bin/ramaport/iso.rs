@@ -68,8 +68,9 @@ fn root_extent(f: &mut File) -> io::Result<(u32, u32)> {
     Ok((read_u32_le(&pvd, 158), read_u32_le(&pvd, 166)))
 }
 
-/// Reads a single file (e.g. `PS3_GAME/PIC1.PNG`) directly from a decrypted PS3 ISO.
-pub fn read_file(iso_path: &Path, rel_path: &str) -> io::Result<Vec<u8>> {
+/// Locates a file (e.g. `PS3_GAME/USRDIR/CARS3.P3R`) inside a decrypted PS3 ISO,
+/// returning `(byte_offset, byte_size)` without reading the file payload.
+pub fn locate_file(iso_path: &Path, rel_path: &str) -> io::Result<(u64, u64)> {
     let mut f = File::open(iso_path)?;
     let (mut cur_lba, mut cur_len) = root_extent(&mut f)?;
     let parts: Vec<&str> = rel_path.split('/').filter(|p| !p.is_empty()).collect();
@@ -83,10 +84,7 @@ pub fn read_file(iso_path: &Path, rel_path: &str) -> io::Result<Vec<u8>> {
             if found.is_dir {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected file"));
             }
-            f.seek(SeekFrom::Start(found.lba as u64 * SECTOR))?;
-            let mut buf = vec![0u8; found.size as usize];
-            f.read_exact(&mut buf)?;
-            return Ok(buf);
+            return Ok((found.lba as u64 * SECTOR, found.size as u64));
         }
         if !found.is_dir {
             return Err(io::Error::new(io::ErrorKind::NotFound, "Not a directory"));
@@ -95,6 +93,16 @@ pub fn read_file(iso_path: &Path, rel_path: &str) -> io::Result<Vec<u8>> {
         cur_len = found.size;
     }
     Err(io::Error::new(io::ErrorKind::InvalidInput, "Empty path"))
+}
+
+/// Reads a single file (e.g. `PS3_GAME/PIC1.PNG`) directly from a decrypted PS3 ISO.
+pub fn read_file(iso_path: &Path, rel_path: &str) -> io::Result<Vec<u8>> {
+    let (off, size) = locate_file(iso_path, rel_path)?;
+    let mut f = File::open(iso_path)?;
+    f.seek(SeekFrom::Start(off))?;
+    let mut buf = vec![0u8; size as usize];
+    f.read_exact(&mut buf)?;
+    Ok(buf)
 }
 
 /// Validates that an ISO contains a decrypted `PS3_GAME/PARAM.SFO` and `PS3_GAME/USRDIR/EBOOT.BIN`.

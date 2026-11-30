@@ -1358,6 +1358,48 @@ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcA(hwnd, msg, wp, lp);
 }
 
+typedef struct {
+    int target;
+    int current;
+    int found;
+    MONITORINFO info;
+} MonPickCtx;
+
+static BOOL CALLBACK mon_pick_cb(HMONITOR hmon, HDC hdc, LPRECT lprc, LPARAM data)
+{
+    (void)hdc; (void)lprc;
+    MonPickCtx* c = (MonPickCtx*)data;
+    c->current++;
+    if (c->current == c->target) {
+        c->info.cbSize = sizeof(MONITORINFO);
+        if (GetMonitorInfoA(hmon, &c->info)) {
+            c->found = 1;
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+static int get_selected_monitor_info(HWND hwnd, MONITORINFO* out)
+{
+    const char* me = getenv("RAMAPORT_MONITOR");
+    int idx = (me && *me) ? atoi(me) : 0;
+    if (idx > 0) {
+        MonPickCtx ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.target = idx;
+        EnumDisplayMonitors(NULL, NULL, mon_pick_cb, (LPARAM)&ctx);
+        if (ctx.found) {
+            *out = ctx.info;
+            return 1;
+        }
+    }
+    out->cbSize = sizeof(MONITORINFO);
+    HMONITOR hm = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+                       : MonitorFromPoint((POINT){0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    return GetMonitorInfoA(hm, out) ? 1 : 0;
+}
+
 static HWND create_window(u32 width, u32 height, const char* title)
 {
     HINSTANCE hinst = GetModuleHandle(NULL);
@@ -1375,7 +1417,13 @@ static HWND create_window(u32 width, u32 height, const char* title)
     RegisterClassExA(&wc);
 
     RECT wa = {0};
-    int have_wa = SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0);
+    MONITORINFO sel_mi;
+    int have_wa = get_selected_monitor_info(NULL, &sel_mi);
+    if (have_wa) {
+        wa = sel_mi.rcWork;
+    } else {
+        have_wa = SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0);
+    }
     if (have_wa) {
         /* v154: a window larger than the screen's work area is shrunk (same aspect); DXGI scales the image */
         const double mw = (double)(wa.right - wa.left) * 0.95, mh = (double)(wa.bottom - wa.top) * 0.90;
@@ -1471,11 +1519,43 @@ static int init_d3d12(u32 width, u32 height)
         return -1;
     }
 
+    /* Optional explicit GPU adapter selection via D3D12_ADAPTER=<0-based hardware index> */
+    {
+        const char* ae = getenv("D3D12_ADAPTER");
+        if (ae && *ae && _stricmp(ae, "auto") != 0) {
+            int want = atoi(ae);
+            if (want >= 0) {
+                int hw_idx = 0;
+                IDXGIAdapter1* adapter = NULL;
+                for (UINT ai = 0; factory->lpVtbl->EnumAdapters1(factory, ai, &adapter) != DXGI_ERROR_NOT_FOUND; ai++) {
+                    DXGI_ADAPTER_DESC1 ad;
+                    adapter->lpVtbl->GetDesc1(adapter, &ad);
+                    if (!(ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+                        if (hw_idx == want &&
+                            SUCCEEDED(D3D12CreateDevice((IUnknown*)adapter,
+                                D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device,
+                                (void**)&s_d3d.device))) {
+                            printf("[D3D12] selected adapter #%d: %ls (VRAM %llu MB)\n",
+                                   want, ad.Description,
+                                   (unsigned long long)(ad.DedicatedVideoMemory >> 20));
+                            if (!s_adapter3)
+                                adapter->lpVtbl->QueryInterface(adapter, &IID_IDXGIAdapter3, (void**)&s_adapter3);
+                            adapter->lpVtbl->Release(adapter);
+                            break;
+                        }
+                        hw_idx++;
+                    }
+                    adapter->lpVtbl->Release(adapter);
+                    adapter = NULL;
+                }
+            }
+        }
+    }
     /* Create D3D12 device. On a dual-GPU laptop a NULL adapter usually lands on
      * the integrated GPU; explicitly pick the high-performance (discrete)
      * adapter via IDXGIFactory6. Set CELLMARK_IGPU to force the low-power one
      * (for A/B testing a suspected iGPU-driver stall). */
-    {
+    if (!s_d3d.device) {
         IDXGIFactory6* factory6 = NULL;
         if (SUCCEEDED(factory->lpVtbl->QueryInterface(
                 factory, &IID_IDXGIFactory6, (void**)&factory6))) {

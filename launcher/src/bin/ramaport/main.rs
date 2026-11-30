@@ -109,11 +109,16 @@ struct Settings {
     render_scale: String,
     aniso: String,
     shadows: bool,
+    high_lod: bool,
+    depth_blur: bool,
     mipmaps: bool,
     perf_hud: bool,
+    skip_intro: bool,
     fov: String,
     vibration: u32,
     volume: u32,
+    gpu_id: String,
+    monitor: String,
     language: String,
     kbm_input: bool,
     merge_port0: bool,
@@ -132,11 +137,16 @@ impl Default for Settings {
             render_scale: "auto".to_owned(),
             aniso: "16".to_owned(),
             shadows: true,
+            high_lod: true,
+            depth_blur: true,
             mipmaps: true,
             perf_hud: true,
+            skip_intro: false,
             fov: "1.00".to_owned(),
             vibration: 100,
             volume: 100,
+            gpu_id: "auto".to_owned(),
+            monitor: String::new(),
             language: "English".to_owned(),
             kbm_input: false,
             merge_port0: true,
@@ -164,8 +174,11 @@ impl Settings {
                         "render_scale" => s.render_scale = v.to_owned(),
                         "aniso" => s.aniso = v.to_owned(),
                         "shadows" => s.shadows = as_bool(v),
+                        "high_lod" => s.high_lod = as_bool(v),
+                        "depth_blur" => s.depth_blur = as_bool(v),
                         "mipmaps" => s.mipmaps = as_bool(v),
                         "perf_hud" => s.perf_hud = as_bool(v),
+                        "skip_intro" => s.skip_intro = as_bool(v),
                         "fov" => s.fov = v.to_owned(),
                         "vibration" => {
                             if let Ok(n) = v.parse::<u32>() {
@@ -177,6 +190,8 @@ impl Settings {
                                 s.volume = n.min(200);
                             }
                         }
+                        "gpu_id" => s.gpu_id = v.to_owned(),
+                        "monitor" => s.monitor = v.to_owned(),
                         "language" => s.language = v.to_owned(),
                         "kbm_input" => s.kbm_input = as_bool(v),
                         "merge_port0" => s.merge_port0 = as_bool(v),
@@ -196,7 +211,7 @@ impl Settings {
         }
         let b = |v: bool| if v { 1 } else { 0 };
         let body = format!(
-            "game_dir={}\nsize={}\nmode={}\nrate={}\nvsync={}\nrender_scale={}\naniso={}\nshadows={}\nmipmaps={}\nperf_hud={}\nfov={}\nvibration={}\nvolume={}\nlanguage={}\nkbm_input={}\nmerge_port0={}\nslideshow_secs={}\nsave_slot={}\n",
+            "game_dir={}\nsize={}\nmode={}\nrate={}\nvsync={}\nrender_scale={}\naniso={}\nshadows={}\nhigh_lod={}\ndepth_blur={}\nmipmaps={}\nperf_hud={}\nskip_intro={}\nfov={}\nvibration={}\nvolume={}\ngpu_id={}\nmonitor={}\nlanguage={}\nkbm_input={}\nmerge_port0={}\nslideshow_secs={}\nsave_slot={}\n",
             self.game_dir,
             self.size,
             self.mode,
@@ -205,11 +220,16 @@ impl Settings {
             self.render_scale,
             self.aniso,
             b(self.shadows),
+            b(self.high_lod),
+            b(self.depth_blur),
             b(self.mipmaps),
             b(self.perf_hud),
+            b(self.skip_intro),
             self.fov,
             self.vibration,
             self.volume,
+            self.gpu_id,
+            self.monitor,
             self.language,
             b(self.kbm_input),
             b(self.merge_port0),
@@ -262,6 +282,8 @@ struct App {
     update_info: Option<Result<UpdateInfo, String>>,
     checking_update: bool,
     installing_update: bool,
+    gpus: Vec<(String, String)>,
+    monitors: Vec<(String, String)>,
 }
 
 impl App {
@@ -345,6 +367,8 @@ impl App {
             update_info: None,
             checking_update: false,
             installing_update: false,
+            gpus: Vec::new(),
+            monitors: enumerate_monitors(),
         }
     }
 
@@ -357,6 +381,13 @@ impl App {
         }
         if std::env::var_os("RAMAPORT_SMOKE_PAGE").is_none() {
             self.check_for_updates(false);
+            let handle = self.handle.clone();
+            thread::spawn(move || {
+                let gpus = enumerate_gpus();
+                handle.update(move |app, _| {
+                    app.gpus = gpus;
+                });
+            });
         }
     }
 
@@ -898,7 +929,9 @@ impl App {
             .env("VP_NOFIXPROJ", "1")
             .env("SPURS_APPEND_CHAIN", "1")
             .env("LOD_SKY_ONLY", "0")
-            .env("LOD_DIST_SCALE", "1")
+            .env("LOD_DIST_SCALE", if self.settings.high_lod { "2.0" } else { "1" })
+            .env("DEPTH_BLUR", if self.settings.depth_blur { "1" } else { "0" })
+            .env("RAMAPORT_SKIP_INTRO", if self.settings.skip_intro { "1" } else { "0" })
             .env("CULL_VP_SCALE", "0")
             .env("GCM_REF_GAP_US", "10")
             .env("RAMAPORT_WIDTH", w)
@@ -919,6 +952,12 @@ impl App {
             .env("RAMAPORT_LANG", &self.settings.language);
         if self.settings.render_scale != "auto" {
             cmd.env("RES_SCALE", &self.settings.render_scale);
+        }
+        if self.settings.gpu_id != "auto" && !self.settings.gpu_id.is_empty() {
+            cmd.env("D3D12_ADAPTER", &self.settings.gpu_id);
+        }
+        if !self.settings.monitor.is_empty() {
+            cmd.env("RAMAPORT_MONITOR", &self.settings.monitor);
         }
         if let Some(slot) = self.slots.iter().find(|s| s.id == self.settings.save_slot)
             && slot.id != "default"
@@ -1350,6 +1389,80 @@ fn copy_save_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
         )?;
     }
     Ok(())
+}
+
+fn enumerate_monitors() -> Vec<(String, String)> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{
+            Foundation::{LPARAM, RECT},
+            Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO},
+        };
+        unsafe extern "system" fn cb(
+            hmon: HMONITOR,
+            _hdc: HDC,
+            _rect: *mut RECT,
+            data: LPARAM,
+        ) -> i32 {
+            let out = unsafe { &mut *(data as *mut Vec<(String, String)>) };
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..MONITORINFO::default()
+            };
+            if unsafe { GetMonitorInfoW(hmon, &mut mi) } != 0 {
+                let idx = out.len() + 1;
+                let w = mi.rcMonitor.right - mi.rcMonitor.left;
+                let h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+                out.push((idx.to_string(), format!("Display {idx} ({w}×{h})")));
+            }
+            1
+        }
+        let mut out: Vec<(String, String)> = Vec::new();
+        unsafe {
+            EnumDisplayMonitors(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                Some(cb),
+                (&raw mut out) as LPARAM,
+            );
+        }
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+fn enumerate_gpus() -> Vec<(String, String)> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        let out = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "(Get-CimInstance Win32_VideoController | Where-Object { $_.Name -and $_.Name -notmatch 'Basic Render|Parsec|Virtual' } | Select-Object -ExpandProperty Name)",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let Ok(out) = out else {
+            return Vec::new();
+        };
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .enumerate()
+            .map(|(i, name)| (i.to_string(), name.to_owned()))
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
 }
 
 #[cfg(windows)]

@@ -631,6 +631,60 @@ fn settings(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
                     }
                 },
             );
+            let mut gpu_options: Vec<(String, String)> = vec![("auto".to_owned(), "Auto".to_owned())];
+            for (id, name) in &app.gpus {
+                gpu_options.push((id.clone(), format!("#{id}: {name}")));
+            }
+            let gpu_current = gpu_options
+                .iter()
+                .find(|(id, _)| id == &cfg.gpu_id)
+                .map(|(_, l)| l.clone())
+                .unwrap_or_else(|| format!("#{}", cfg.gpu_id));
+            let gpu_labels: Vec<String> = gpu_options.iter().map(|(_, l)| l.clone()).collect();
+            let gpu_map = gpu_options.clone();
+            let gpu = selection(
+                "gpu-adapter",
+                "GPU Adapter",
+                &gpu_current,
+                gpu_labels,
+                172.0,
+                Placement::BottomEnd,
+                app,
+                kit,
+                overlays,
+                move |s, v| {
+                    if let Some((id, _)) = gpu_map.iter().find(|(_, l)| l == v) {
+                        s.gpu_id = id.clone();
+                    }
+                },
+            );
+            let mut mon_options: Vec<(String, String)> = vec![(String::new(), "Primary Display".to_owned())];
+            for (id, label) in &app.monitors {
+                mon_options.push((id.clone(), label.clone()));
+            }
+            let mon_current = mon_options
+                .iter()
+                .find(|(id, _)| id == &cfg.monitor)
+                .map(|(_, l)| l.clone())
+                .unwrap_or_else(|| format!("Display {}", cfg.monitor));
+            let mon_labels: Vec<String> = mon_options.iter().map(|(_, l)| l.clone()).collect();
+            let mon_map = mon_options.clone();
+            let monitor = selection(
+                "display-monitor",
+                "Monitor",
+                &mon_current,
+                mon_labels,
+                188.0,
+                Placement::BottomEnd,
+                app,
+                kit,
+                overlays,
+                move |s, v| {
+                    if let Some((id, _)) = mon_map.iter().find(|(_, l)| l == v) {
+                        s.monitor = id.clone();
+                    }
+                },
+            );
             let presets = astryx::action_card(
                 kit,
                 "presets",
@@ -646,6 +700,7 @@ fn settings(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
                 .child(setting_row(kit, "Display Mode", mode))
                 .child(setting_row(kit, "Render Resolution", size))
                 .child(setting_row(kit, "Frame Rate Limit", rate))
+                .child(setting_row(kit, "Monitor", monitor))
                 .child(setting_row(
                     kit,
                     "Vertical Sync (VSync)",
@@ -658,10 +713,21 @@ fn settings(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
                 .child(section_header(kit, "Rendering Quality"))
                 .child(setting_row(kit, "Internal Resolution", scale))
                 .child(setting_row(kit, "Texture Filtering", aniso))
+                .child(setting_row(kit, "GPU Adapter", gpu))
                 .child(setting_row(
                     kit,
                     "Dynamic Shadows",
                     toggle_switch(kit, "shadows", "Dynamic Shadows", cfg.shadows, active, |s| s.shadows = !s.shadows),
+                ))
+                .child(setting_row(
+                    kit,
+                    "Force High LOD",
+                    toggle_switch(kit, "high-lod", "Force High LOD", cfg.high_lod, active, |s| s.high_lod = !s.high_lod),
+                ))
+                .child(setting_row(
+                    kit,
+                    "Depth Blur",
+                    toggle_switch(kit, "depth-blur", "Depth Blur", cfg.depth_blur, active, |s| s.depth_blur = !s.depth_blur),
                 ))
                 .child(setting_row(
                     kit,
@@ -759,6 +825,11 @@ fn settings(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
                 .gap(6.0)
                 .child(section_header(kit, "Camera & HUD"))
                 .child(setting_row(kit, "Camera FOV", fov))
+                .child(setting_row(
+                    kit,
+                    "Skip Intro Logos",
+                    toggle_switch(kit, "skip-intro", "Skip Intro Logos", cfg.skip_intro, active, |s| s.skip_intro = !s.skip_intro),
+                ))
                 .child(setting_row(
                     kit,
                     "Show Frame Rate (F1)",

@@ -502,6 +502,32 @@ static int fd_alloc_iso_dir(void)
     return -1;
 }
 
+static bool fs_is_intro_logo_movie(const char* gpath)
+{
+    static int s_skip = -1;
+    if (s_skip < 0) {
+        const char* e = getenv("RAMAPORT_SKIP_INTRO");
+        s_skip = (e && *e && *e != '0') ? 1 : 0;
+    }
+    if (!s_skip || !gpath) return false;
+    char low[1024];
+    size_t n = 0;
+    for (; gpath[n] && n + 1 < sizeof(low); n++) {
+        char c = gpath[n];
+        if (c == '\\') c = '/';
+        low[n] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+    }
+    low[n] = '\0';
+    if (n < 4 || strcmp(low + n - 4, ".bik") != 0) return false;
+    if (!strstr(low, "/movies/")) return false;
+    const char* base = strrchr(low, '/');
+    base = base ? base + 1 : low;
+    return strncmp(base, "disney", 6) == 0 ||
+           strncmp(base, "pixar", 5) == 0 ||
+           strncmp(base, "thq", 3) == 0 ||
+           strncmp(base, "incin", 5) == 0;
+}
+
 /* ---- handlers ---- */
 static void cellFsOpen(ppu_context* ctx)
 {
@@ -509,6 +535,12 @@ static void cellFsOpen(ppu_context* ctx)
     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
     uint32_t flags  = (uint32_t)ctx->gpr[4];
     uint32_t fd_ptr = (uint32_t)ctx->gpr[5];
+
+    if (fs_is_intro_logo_movie(gpath)) {
+        fprintf(stderr, "[fs] RAMAPORT_SKIP_INTRO: skipping '%s'\n", gpath);
+        ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT;
+        return;
+    }
 
     if ((flags & 0x3) == CELL_FS_O_RDONLY && iso_vfs_init() &&
         (strncmp(gpath, "/dev_bdvd", 9) == 0 || strncmp(gpath, "/app_home", 9) == 0)) {
@@ -1034,6 +1066,10 @@ static void cellFsStat(ppu_context* ctx)
     char gpath[1024], hpath[1100];
     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
     uint32_t sb = (uint32_t)ctx->gpr[4];
+    if (fs_is_intro_logo_movie(gpath)) {
+        ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT;
+        return;
+    }
     if (iso_vfs_init() && (strncmp(gpath, "/dev_bdvd", 9) == 0 || strncmp(gpath, "/app_home", 9) == 0)) {
         const IsoNode* node = iso_lookup_guest(gpath);
         if (!node) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return; }

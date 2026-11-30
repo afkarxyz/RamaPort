@@ -512,6 +512,7 @@ fn toggle_switch(
 #[derive(Clone, Copy)]
 struct Preset {
     name: &'static str,
+    rate: &'static str,
     size: &'static str,
     scale: &'static str,
     aniso: &'static str,
@@ -519,10 +520,10 @@ struct Preset {
 }
 
 const PRESETS: [(&str, Preset); 4] = [
-    ("preset-handheld", Preset { name: "Handheld (720p)", size: "1280x720", scale: "1", aniso: "4", shadows: false }),
-    ("preset-balanced", Preset { name: "Balanced (1080p)", size: "1920x1080", scale: "1.5", aniso: "8", shadows: true }),
-    ("preset-high-refresh", Preset { name: "High Refresh (1440p)", size: "2560x1440", scale: "2", aniso: "16", shadows: true }),
-    ("preset-ultra", Preset { name: "Ultra (4K)", size: "3840x2160", scale: "3", aniso: "16", shadows: true }),
+    ("preset-handheld", Preset { name: "Handheld (720p)", rate: "60 FPS", size: "1280x720", scale: "1", aniso: "4", shadows: false }),
+    ("preset-balanced", Preset { name: "Balanced (1080p)", rate: "60 FPS", size: "1920x1080", scale: "1.5", aniso: "8", shadows: true }),
+    ("preset-high-refresh", Preset { name: "High Refresh (1440p)", rate: "120 FPS", size: "2560x1440", scale: "2", aniso: "16", shadows: true }),
+    ("preset-ultra", Preset { name: "Ultra (4K)", rate: "60 FPS", size: "3840x2160", scale: "3", aniso: "16", shadows: true }),
 ];
 
 fn preset_button(kit: &Kit, key: &str, preset: Preset, active: bool) -> El {
@@ -542,7 +543,7 @@ fn preset_button(kit: &Kit, key: &str, preset: Preset, active: bool) -> El {
                 s.aniso = preset.aniso.to_owned();
                 s.shadows = preset.shadows;
                 s.mipmaps = true;
-                s.rate = "60 FPS".to_owned();
+                s.rate = preset.rate.to_owned();
                 app.dirty();
             })
         }),

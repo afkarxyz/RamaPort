@@ -2443,6 +2443,7 @@ dependencies = [
  "rfd",
  "rune",
  "rune-kit",
+ "tempfile",
  "windows-sys 0.61.2",
  "winresource",
 ]

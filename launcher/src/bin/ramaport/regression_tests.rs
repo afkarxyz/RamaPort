@@ -1,0 +1,118 @@
+use super::*;
+use tempfile::tempdir;
+
+fn write_save(dir: &Path, data: &[u8]) {
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join("0_DATA.DAT"), data).unwrap();
+    fs::write(dir.join("0_HEADER.DAT"), b"header").unwrap();
+}
+
+fn disc_metadata(title: &[u8; 9]) -> Vec<u8> {
+    let mut sfo = vec![0; 36];
+    sfo[..4].copy_from_slice(b"\0PSF");
+    sfo[8..12].copy_from_slice(&36u32.to_le_bytes());
+    sfo[12..16].copy_from_slice(&48u32.to_le_bytes());
+    sfo[16..20].copy_from_slice(&1u32.to_le_bytes());
+    sfo[24..28].copy_from_slice(&10u32.to_le_bytes());
+    sfo.extend_from_slice(b"TITLE_ID\0\0\0\0");
+    sfo.extend_from_slice(title);
+    sfo.push(0);
+    sfo
+}
+
+#[test]
+fn repeat_import_keeps_both_slots_and_reserves_builtin_names() {
+    let tmp = tempdir().unwrap();
+    let slots = tmp.path().join("slots");
+    let src = tmp.path().join("source");
+    write_save(&src, b"first");
+    let first = import_save(&src, &slots, "BLUS30319-0").unwrap();
+    write_save(&src, b"second");
+    let second = import_save(&src, &slots, "BLUS30319-0").unwrap();
+    assert_ne!(first, second);
+    for (id, data) in [(first, b"first".as_slice()), (second, b"second".as_slice())] {
+        assert_eq!(fs::read(slots.join(id).join("BLUS30319-0/0_DATA.DAT")).unwrap(), data);
+    }
+    for reserved in ["DEFAULT", "builtin_100"] {
+        let id = import_save(&src, &slots, reserved).unwrap();
+        assert!(!id.eq_ignore_ascii_case(reserved));
+    }
+}
+
+#[test]
+fn export_round_trip_preserves_files_and_existing_backup() {
+    let tmp = tempdir().unwrap();
+    let src = tmp.path().join("source");
+    let target = tmp.path().join("BLUS30319-0");
+    write_save(&src, b"original");
+    fs::write(src.join("ICON0.PNG"), b"icon").unwrap();
+    export_save(&src, &target).unwrap();
+    fs::write(src.join("0_DATA.DAT"), b"new").unwrap();
+    assert_eq!(export_save(&src, &target).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+    let slots = tmp.path().join("slots");
+    let id = import_save(&target, &slots, "restored").unwrap();
+    let restored = slots.join(id).join("BLUS30319-0");
+    assert_eq!(fs::read(restored.join("0_DATA.DAT")).unwrap(), b"original");
+    assert_eq!(fs::read(restored.join("ICON0.PNG")).unwrap(), b"icon");
+    assert!(restored.join("PARAM.SFO").is_file());
+}
+
+#[test]
+fn incomplete_save_leaves_no_slot_or_export() {
+    let tmp = tempdir().unwrap();
+    let slots = tmp.path().join("slots");
+    let src = tmp.path().join("source");
+    write_save(&src, b"part");
+    fs::remove_file(src.join("0_HEADER.DAT")).unwrap();
+    assert!(import_save(&src, &slots, "partial").is_err());
+    assert_eq!(fs::read_dir(slots).unwrap().count(), 0);
+    let target = tmp.path().join("BLUS30319-0");
+    assert!(export_save(&src, &target).is_err());
+    assert!(!target.exists());
+}
+
+#[test]
+fn source_checks_title_and_required_files_from_both_folder_layouts() {
+    let tmp = tempdir().unwrap();
+    let game = tmp.path().join("PS3_GAME");
+    let usr = game.join("USRDIR");
+    fs::create_dir_all(&usr).unwrap();
+    fs::write(usr.join("EBOOT.elf"), b"exe").unwrap();
+    assert!(!is_valid_source(tmp.path()));
+    for name in ["CARS3.prx", "CARS3.P3R"] {
+        fs::write(usr.join(name), b"data").unwrap();
+    }
+    let sfo = game.join("PARAM.SFO");
+    fs::write(&sfo, disc_metadata(b"BLUS30319")).unwrap();
+    assert_eq!(resolve_game_paths(&game), resolve_game_paths(tmp.path()));
+    assert!(is_valid_source(&game));
+    let mut other = disc_metadata(b"BLUS00000");
+    other.extend_from_slice(b"BLUS30319");
+    fs::write(&sfo, other).unwrap();
+    assert!(!is_valid_source(&game));
+    fs::remove_file(sfo).unwrap();
+    assert!(is_valid_source(&game));
+}
+
+#[test]
+fn settings_round_trip_and_invalid_control_maps_restore_default_bindings() {
+    let tmp = tempdir().unwrap();
+    let ini = tmp.path().join("profile/settings.ini");
+    let mut s = Settings::default();
+    assert!(s.skip_intro);
+    s.save(&ini).unwrap();
+    s.pad_map.swap(0, 3);
+    s.skip_intro = false;
+    s.size = "3440x1440".into();
+    s.rate = "Unlimited".into();
+    s.save(&ini).unwrap();
+    let restored = Settings::load(&ini);
+    assert_eq!(restored.pad_map, s.pad_map);
+    assert!(!restored.skip_intro);
+    assert_eq!(restored.size, s.size);
+    assert_eq!(restored.rate, s.rate);
+    for invalid in ["0,0,2,3,4,5,6,7,8,9,10,11,12,13,14", "1,X,0,2,3,4,5,6,7,8,9,10,11,12,13,14"] {
+        fs::write(&ini, format!("pad_map={invalid}\n")).unwrap();
+        assert_eq!(Settings::load(&ini).pad_map, DEFAULT_PAD_MAP);
+    }
+}

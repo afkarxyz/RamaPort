@@ -105,15 +105,33 @@ pub fn read_file(iso_path: &Path, rel_path: &str) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Validates that an ISO contains a decrypted `PS3_GAME/PARAM.SFO` and `PS3_GAME/USRDIR/EBOOT.BIN`.
-pub fn is_valid_ps3_iso(iso_path: &Path) -> bool {
-    if !iso_path.is_file() {
+/// Read the TITLE_ID entry from the PARAM.SFO index.
+pub fn supported_title(sfo: &[u8]) -> bool {
+    if sfo.len() < 20 || !sfo.starts_with(b"\x00PSF") {
         return false;
     }
-    let Ok(sfo) = read_file(iso_path, "PS3_GAME/PARAM.SFO") else {
-        return false;
-    };
-    sfo.starts_with(b"\x00PSF")
+    let keys = read_u32_le(sfo, 8) as usize;
+    let values = read_u32_le(sfo, 12) as usize;
+    let count = read_u32_le(sfo, 16) as usize;
+    let Some(key_table) = sfo.get(keys..values) else { return false };
+    let Some(index) = sfo.get(20..keys) else { return false };
+    for entry in index.chunks_exact(16).take(count) {
+        let key = u16::from_le_bytes([entry[0], entry[1]]) as usize;
+        if key_table.get(key..).is_some_and(|k| k.starts_with(b"TITLE_ID\0")) {
+            let offset = read_u32_le(entry, 12) as usize;
+            let len = read_u32_le(entry, 4) as usize;
+            let value = sfo.get(values..).and_then(|t| t.get(offset..)).and_then(|t| t.get(..len));
+            return value.and_then(|v| v.split(|&b| b == 0).next()) == Some(b"BLUS30319");
+        }
+    }
+    false
+}
+
+pub fn is_valid_ps3_iso(iso_path: &Path) -> bool {
+    read_file(iso_path, "PS3_GAME/PARAM.SFO").is_ok_and(|sfo| supported_title(&sfo))
+        && ["EBOOT.BIN", "CARS3.SPRX", "CARS3.P3R"].iter().all(|name| {
+            locate_file(iso_path, &format!("PS3_GAME/USRDIR/{name}")).is_ok_and(|(_, n)| n > 0)
+        })
 }
 
 /// Extracts `PS3_GAME/` (skipping `PS3_UPDATE`) into `dest_dir`, skipping already-extracted files.

@@ -68,22 +68,20 @@ const XBOX_ART: [&[u8]; 15] = [
 ];
 
 /// Remappable controller actions in `DUALSHOCK_ART` / `XBOX_ART` order.
-const PAD_ACTIONS: [(&str, &str); 15] = [
-    ("Accelerate", "W / Up"),
-    ("Brake / Reverse", "S / Down"),
-    ("Handbrake / Cancel", "Q"),
-    ("Confirm / Jump", "E"),
-    ("Boost / Nitro", "Shift / Space"),
-    ("Pause Menu", "Esc / Enter"),
-    ("Horn / Taunt", "H"),
-    ("Powerslide / Drift", "Left Ctrl"),
-    ("Jump / Hop", "R"),
-    ("Look Back", "C"),
-    ("Camera / Tricks", "V"),
-    ("Menu Up", "Up"),
-    ("Menu Down", "Down"),
-    ("Menu Left", "Left"),
-    ("Menu Right", "Right"),
+const PAD_ACTIONS: [&str; 15] = [
+    "Accelerate", "Brake / Reverse", "Handbrake / Cancel", "Confirm / Jump", "Boost / Nitro",
+    "Pause Menu", "Horn / Taunt", "Powerslide / Drift", "Jump / Hop", "Look Back",
+    "Camera / Tricks", "Menu Up", "Menu Down", "Menu Left", "Menu Right",
+];
+
+// Keyboard input enters the same physical-button map as the controller in cellPad.c.
+const KEYBOARD_LABELS: [&str; 15] = [
+    "2", "1", "A", "Z", "X", "Enter", "S", "Q", "W", "Unbound", "Unbound",
+    "Up", "Down", "Left", "Right",
+];
+const KBM_LABELS: [&str; 15] = [
+    "R", "Q", "F", "Space", "C", "Esc / Enter", "E", "Right Mouse", "Left Mouse",
+    "V", "Middle Mouse", "Ctrl", "Down", "Left", "Right",
 ];
 
 const DUALSHOCK_LABELS: [&str; 15] = [
@@ -1093,13 +1091,14 @@ fn controls(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
     .radius(kit.radius.sm);
     let steer = control_columns(
         body(kit, "Steer"),
-        body(kit, "A / D"),
+        body(kit, if app.settings.kbm_input { "A / D" } else { "Left / Right" }),
         pad_cell(kit, assets.map(|a| &a.dualshock_stick), "Left Stick"),
         pad_cell(kit, assets.map(|a| &a.xbox_stick), "Left Stick"),
     );
     let ds_options: Vec<String> = DUALSHOCK_LABELS.iter().map(|s| (*s).to_owned()).collect();
     let mut list = col().w_full().child(steer);
-    for (index, (name, key)) in PAD_ACTIONS.iter().enumerate() {
+    let keys = if app.settings.kbm_input { &KBM_LABELS } else { &KEYBOARD_LABELS };
+    for (index, name) in PAD_ACTIONS.iter().enumerate() {
         let mapped = app.settings.pad_map[index].min(14);
         let dualshock = assets.map(|a| &a.dualshock[mapped]);
         let xbox_art = assets.map(|a| &a.xbox[mapped]);
@@ -1132,7 +1131,7 @@ fn controls(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
         list = list.child(
             control_columns(
                 body(kit, *name),
-                body(kit, *key),
+                body(kit, keys[mapped]),
                 row().gap(7.0).center_y().child(art(dualshock, 21.0, 21.0)).child(select),
                 pad_cell(kit, xbox_art, XBOX_LABELS[mapped]),
             )

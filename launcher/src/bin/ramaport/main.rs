@@ -11,12 +11,10 @@ mod trophies;
 mod updater;
 mod view;
 
-use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -281,7 +279,6 @@ pub struct ToastNotice {
 
 struct App {
     handle: AppHandle<App>,
-    window: Rc<RefCell<Option<WindowHandle>>>,
     assets: Option<view::Artwork>,
     cover: Option<Image>,
     backdrops: Vec<Image>,
@@ -318,7 +315,7 @@ struct App {
 }
 
 impl App {
-    fn open(handle: AppHandle<App>, window: Rc<RefCell<Option<WindowHandle>>>) -> Self {
+    fn open(handle: AppHandle<App>) -> Self {
         let settings_path = profile_dir().join("settings.ini");
         let mut settings = Settings::load(&settings_path);
         if settings.game_dir.is_empty()
@@ -367,7 +364,6 @@ impl App {
             .unwrap_or_default();
         Self {
             handle,
-            window,
             assets: None,
             cover: None,
             backdrops: Vec::new(),
@@ -1661,12 +1657,11 @@ fn main() {
             view::view,
         )
     };
-    let native_window = Rc::new(RefCell::new(None));
-    let remember_window = native_window.clone();
     let app = RuneApp::new(spec).on_window(move |window| {
         #[cfg(windows)]
         center_window(window);
-        *remember_window.borrow_mut() = Some(window.clone());
+        #[cfg(not(windows))]
+        let _ = window;
     });
     // Like PistonPort: scroll bars always show, unless the command line says otherwise.
     let mut rune_args: Vec<String> = std::env::args().skip(1).collect();
@@ -1676,7 +1671,7 @@ fn main() {
     }
     let handle = app.handle();
     app.args(rune_args)
-        .init(move || App::open(handle, native_window))
+        .init(move || App::open(handle))
         .window_options(WindowOptions {
             borderless: true,
             ..WindowOptions::default()

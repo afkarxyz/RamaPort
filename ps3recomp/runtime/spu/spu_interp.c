@@ -35,7 +35,7 @@ uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel);
  * instance, so a process-global slot races and can be consumed by the wrong
  * instance. Keep the handoff on the dispatching host thread instead. */
 #if defined(_MSC_VER)
-#  define SPU_INTERP_TLS __declspec(thread)
+#  define SPU_INTERP_TLS __thread
 #else
 #  define SPU_INTERP_TLS __thread
 #endif

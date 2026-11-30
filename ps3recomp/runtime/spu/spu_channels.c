@@ -32,7 +32,7 @@
 #include <xmmintrin.h>
 #ifndef SPU_PM_TLS
 #ifdef _MSC_VER
-#define SPU_PM_TLS __declspec(thread)
+#define SPU_PM_TLS __thread
 #else
 #define SPU_PM_TLS _Thread_local
 #endif
@@ -86,7 +86,7 @@ static uint64_t spu_host_ns(void)
  * it), so spu_halt() longjmps back to spu_run_with_halt() in the dispatcher.
  * -----------------------------------------------------------------------*/
 #if defined(_MSC_VER)
-#  define SPU_TLS __declspec(thread)
+#  define SPU_TLS __thread
 #else
 #  define SPU_TLS __thread
 #endif
@@ -283,7 +283,7 @@ void spu_dbg_e60(spu_context* ctx)
  * (sys_spu_thread_group_start -> spu_lifted_thread_run), as opposed to a
  * SPURS job or policy module. See the stop 0x110 case in spu_stop. */
 #ifdef _MSC_VER
-__declspec(thread) int g_spu_in_lifted_raw_thread = 0;
+__thread int g_spu_in_lifted_raw_thread = 0;
 #else
 _Thread_local int g_spu_in_lifted_raw_thread = 0;
 #endif
@@ -1112,7 +1112,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
                                   fprintf(stderr, "[SPU] v110 task fast wake: %s (SPU_TASK_FASTWAKE)\n", s_fw ? "ON" : "off"); }
                   extern
 #if defined(_MSC_VER)
-                  __declspec(thread)
+                  __thread
 #else
                   __thread
 #endif
@@ -1161,7 +1161,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
                   memcpy(t_bline, ctx->resv_line, MFC_ATOMIC_LINE);
                   {   extern
 #if defined(_MSC_VER)
-                      __declspec(thread)
+                      __thread
 #else
                       __thread
 #endif
@@ -2868,7 +2868,7 @@ void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by
             yz_lockstep_block_begin(ctx);
             { extern
 #if defined(_MSC_VER)
-              __declspec(thread)
+              __thread
 #else
               __thread
 #endif

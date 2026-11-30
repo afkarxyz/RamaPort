@@ -882,7 +882,7 @@ static void test_directories_and_process(void)
 }
 
 /* ---- MSVC CRT and intrinsic spellings ------------------------------------ */
-static __declspec(thread) int t_tls_probe;
+static __thread int t_tls_probe;
 
 static void test_msvc_compat(void)
 {

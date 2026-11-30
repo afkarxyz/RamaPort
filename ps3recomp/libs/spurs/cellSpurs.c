@@ -24,7 +24,7 @@
 #include <stdatomic.h>
 #ifndef SPU_PM_TLS
 #ifdef _MSC_VER
-#define SPU_PM_TLS __declspec(thread)
+#define SPU_PM_TLS __thread
 #else
 #define SPU_PM_TLS _Thread_local
 #endif
@@ -5425,7 +5425,7 @@ static int jg_wait(u32 ea)
  * signalling at walker exit deadlocks both sides. Signal when the WORK
  * completes: at END, and on reaching a guard with jobs run this lap. */
 #ifdef _WIN32
-#  define SPURS_JOB_TLS __declspec(thread)
+#  define SPURS_JOB_TLS __thread
 #else
 #  define SPURS_JOB_TLS __thread
 #endif

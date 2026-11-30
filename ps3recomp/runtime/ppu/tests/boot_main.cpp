@@ -594,9 +594,9 @@ static void dbg_printf(const char* fmt, ...);
  * buffer instead of a stream: the suspended thread may own stderr's CRT lock,
  * and writing then deadlocks the watchdog -- and with it every thread that
  * logs. GH3 froze solid (0% CPU, log silent mid-boot) exactly that way. */
-static __declspec(thread) char   s_dbg_capbuf[16384];
-static __declspec(thread) char*  s_dbg_cap = NULL;
-static __declspec(thread) size_t s_dbg_capn = 0;
+static __thread char   s_dbg_capbuf[16384];
+static __thread char*  s_dbg_cap = NULL;
+static __thread size_t s_dbg_capn = 0;
 
 extern "C" const char* g_hle_inflight[];   /* ppu_hle.cpp; 64 entries */
 extern "C" void ppu_report_guest_lrs(void); /* ppu_loader.cpp */

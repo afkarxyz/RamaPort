@@ -173,6 +173,12 @@ static void present_guest_frame(void)
     InterlockedIncrement(&g_frames_presented);
 }
 
+extern "C" {
+const char* g_ramaport_eboot_path = nullptr;
+void     ps3_freeze_dump_now(const char* reason);
+void     ps3_dump_thread_stacks(const char* tag);
+}
+
 static DWORD WINAPI frame_clock(LPVOID)
 {
     const char* title = getenv("PS3_TITLE");
@@ -183,11 +189,21 @@ static DWORD WINAPI frame_clock(LPVOID)
             rsx_ok ? "OK -- window open" : "FAILED");
 
     unsigned  last_flip = 0;
-    ULONGLONG next_tick = GetTickCount64();
+    ULONGLONG start_tick = GetTickCount64();
+    ULONGLONG next_tick = start_tick;
+    int boot_dump_done = (getenv("RAMAPORT_BOOT_DUMP") && atoi(getenv("RAMAPORT_BOOT_DUMP")) > 0) ? 0 : 2;
 
     for (;;) {
         Sleep(4);
         ULONGLONG now = GetTickCount64();
+        if (boot_dump_done == 0 && (now - start_tick) >= 4000) {
+            boot_dump_done = 1;
+            ps3_dump_thread_stacks("t4s");
+        } else if (boot_dump_done == 1 && (now - start_tick) >= 6000) {
+            boot_dump_done = 2;
+            ps3_freeze_dump_now("boot_6s");
+            ps3_dump_thread_stacks("t6s");
+        }
 
         int fired = 0;
         while ((long long)(now - next_tick) >= 0 && fired < 240) {
@@ -356,6 +372,7 @@ int main(int argc, char** argv)
         return 1;
     }
 
+    g_ramaport_eboot_path = argv[1];
     uint32_t entry = ppu_load_elf(argv[1]);
     if (!entry) {
         fprintf(stderr, "ERROR: could not load %s\n", argv[1]);

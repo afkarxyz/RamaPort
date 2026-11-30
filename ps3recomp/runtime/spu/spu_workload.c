@@ -790,7 +790,7 @@ static void spu_async_run(spu_async_job* j)
  * spin backoff then waits on the context's channel CV (woken by the PPU's store to the reserved
  * queue line) instead of SwitchToThread-yielding for thousands of polls. */
 #if defined(_MSC_VER)
-__declspec(thread) int g_spu_async_task_tls = 0;
+__thread int g_spu_async_task_tls = 0;
 #else
 __thread int g_spu_async_task_tls = 0;
 #endif
@@ -1297,7 +1297,7 @@ void spu_taskset_signal_task(uint32_t taskset_ea, uint32_t taskId)
 /* The wait object the current WAIT_SIGNAL names (set by the 0xA70 syscall
  * intercept in spu_channels.c just before it calls us; 0 = unknown). */
 #if defined(_MSC_VER)
-__declspec(thread) uint32_t g_spu_wait_obj_tls = 0;
+__thread uint32_t g_spu_wait_obj_tls = 0;
 #else
 __thread uint32_t g_spu_wait_obj_tls = 0;
 #endif

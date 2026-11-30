@@ -247,7 +247,8 @@ impl App {
             }
             let cache_dir = iso_cache_dir();
             let cached_elf = cache_dir.join("EBOOT.elf");
-            if cached_elf.is_file() {
+            let cached_prx = cache_dir.join("CARS3.prx");
+            if cached_elf.is_file() && cached_prx.is_file() {
                 self.spawn_game(game_exe, cache_dir, cached_elf, Some(src));
                 return;
             }
@@ -435,31 +436,53 @@ fn find_rpcs3_exe() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-fn prepare_iso_eboot(iso_path: &Path, cache_dir: &Path) -> Result<(PathBuf, PathBuf), String> {
-    fs::create_dir_all(cache_dir).map_err(|e| format!("Failed to create cache dir: {e}"))?;
-    let eboot_elf = cache_dir.join("EBOOT.elf");
-    if eboot_elf.is_file() {
-        return Ok((cache_dir.to_path_buf(), eboot_elf));
+fn decrypt_iso_binary(
+    iso_path: &Path,
+    iso_inner: &str,
+    tmp_bin: &Path,
+    out_file: &Path,
+) -> Result<(), String> {
+    if out_file.is_file() {
+        return Ok(());
     }
-    let eboot_bin = cache_dir.join("EBOOT.BIN");
-    let bytes = iso::read_file(iso_path, "PS3_GAME/USRDIR/EBOOT.BIN")
-        .map_err(|e| format!("Failed to read EBOOT.BIN from ISO: {e}"))?;
-    fs::write(&eboot_bin, bytes).map_err(|e| format!("Failed to write EBOOT.BIN: {e}"))?;
+    let bytes = iso::read_file(iso_path, iso_inner)
+        .map_err(|e| format!("Failed to read {iso_inner} from ISO: {e}"))?;
+    fs::write(tmp_bin, bytes).map_err(|e| format!("Failed to write {}: {e}", tmp_bin.display()))?;
     let Some(rpcs3) = find_rpcs3_exe() else {
-        return Err("EBOOT.BIN needs decryption (rpcs3.exe not found)".to_owned());
+        let _ = fs::remove_file(tmp_bin);
+        return Err(format!("{iso_inner} needs decryption (rpcs3.exe not found)"));
     };
     let mut cmd = Command::new(&rpcs3);
-    cmd.args(["--headless", "--decrypt"]).arg(&eboot_bin);
+    cmd.args(["--headless", "--decrypt"]).arg(tmp_bin);
     if let Some(wd) = rpcs3.parent() {
         cmd.current_dir(wd);
     }
     let st = cmd
         .status()
         .map_err(|e| format!("Failed to run rpcs3 --decrypt: {e}"))?;
-    let _ = fs::remove_file(&eboot_bin);
-    if !st.success() || !eboot_elf.is_file() {
-        return Err("Could not decrypt EBOOT.BIN from ISO".to_owned());
+    let _ = fs::remove_file(tmp_bin);
+    if !st.success() || !out_file.is_file() {
+        return Err(format!("Could not decrypt {iso_inner} from ISO"));
     }
+    Ok(())
+}
+
+fn prepare_iso_eboot(iso_path: &Path, cache_dir: &Path) -> Result<(PathBuf, PathBuf), String> {
+    fs::create_dir_all(cache_dir).map_err(|e| format!("Failed to create cache dir: {e}"))?;
+    let eboot_elf = cache_dir.join("EBOOT.elf");
+    let cars3_prx = cache_dir.join("CARS3.prx");
+    decrypt_iso_binary(
+        iso_path,
+        "PS3_GAME/USRDIR/EBOOT.BIN",
+        &cache_dir.join("EBOOT.BIN"),
+        &eboot_elf,
+    )?;
+    decrypt_iso_binary(
+        iso_path,
+        "PS3_GAME/USRDIR/CARS3.SPRX",
+        &cache_dir.join("CARS3.SPRX"),
+        &cars3_prx,
+    )?;
     Ok((cache_dir.to_path_buf(), eboot_elf))
 }
 

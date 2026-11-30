@@ -251,8 +251,8 @@ int64_t sys_timer_usleep(ppu_context* ctx)
          * The old code created a plain timer per call: ~1-2 ms granularity, so the game's
          * audio driver (brbDriver polls with usleep(1000) ~800x/s) and every other 1 ms
          * poller slept up to twice as long as asked -- late audio blocks = stutter. */
-        static __declspec(thread) HANDLE t_timer = NULL;
-        static __declspec(thread) int t_timer_tried = 0;
+        static __thread HANDLE t_timer = NULL;
+        static __thread int t_timer_tried = 0;
         if (!t_timer_tried) {
             t_timer_tried = 1;
             t_timer = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /*CREATE_WAITABLE_TIMER_HIGH_RESOLUTION*/,
@@ -313,6 +313,9 @@ int64_t sys_timer_usleep(ppu_context* ctx)
         nanosleep(&ts, NULL);
     }
 #endif
+
+    { extern void ppu_gcm_pump(void);
+      ppu_gcm_pump(); }
 
     return CELL_OK;
 }

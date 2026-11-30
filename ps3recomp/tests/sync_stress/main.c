@@ -16,7 +16,7 @@
 /* Win32 threads and interlocked ops on every host: a passthrough to
  * <windows.h> on Windows, the runtime's own shim elsewhere. */
 #include "../../runtime/platform/win32_compat.h"
-#include "../../runtime/platform/msvc_compat.h"   /* __declspec(thread), __stdcall */
+#include "../../runtime/platform/msvc_compat.h"   /* __thread, __stdcall */
 #ifdef _WIN32
 #include <process.h>
 #endif
@@ -62,7 +62,7 @@ static uint32_t guest_alloc(uint32_t size)
 /* Per-host-thread guest thread id (the runtime keys mutex ownership / cond
  * ownership checks off ppu_context.thread_id, and sys_cond.c / sys_semaphore.c
  * / sys_event.c's diagnostic levers key off yz_thread_current_id()). */
-static __declspec(thread) uint32_t t_tid = 0;
+static __thread uint32_t t_tid = 0;
 uint32_t yz_thread_current_id(void) { return t_tid; }
 
 static LONG volatile g_next_tid = 1;

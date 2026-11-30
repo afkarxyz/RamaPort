@@ -773,7 +773,7 @@ static inline int spu_channel_has_data(const spu_channel* ch)
  * in later milestones.
  * -----------------------------------------------------------------------*/
 #if defined(_MSC_VER)
-#  define SPU_THREAD_LOCAL __declspec(thread)
+#  define SPU_THREAD_LOCAL __thread
 #else
 #  define SPU_THREAD_LOCAL __thread
 #endif

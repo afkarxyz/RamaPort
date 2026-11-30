@@ -136,7 +136,7 @@ const uint8_t* spurs_job_ls_for_handle(uint32_t handle)
  * own completion being pushed, so a query could be answered with an unrelated
  * job's mailbox. Per-thread keeps each job paired with its own answer. */
 #ifdef _WIN32
-#  define SPURS_JOB_TLS __declspec(thread)
+#  define SPURS_JOB_TLS __thread
 #else
 #  define SPURS_JOB_TLS __thread
 #endif

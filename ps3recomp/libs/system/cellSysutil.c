@@ -81,7 +81,7 @@ void cellSysutilQueueEvent(int slot, uint32_t status, uint32_t param)
 static SRWLOCK s_completion_lock = SRWLOCK_INIT;
 #define COMPLETION_LOCK() AcquireSRWLockExclusive(&s_completion_lock)
 #define COMPLETION_UNLOCK() ReleaseSRWLockExclusive(&s_completion_lock)
-#define COMPLETION_TLS __declspec(thread)
+#define COMPLETION_TLS __thread
 #else
 #include <pthread.h>
 static pthread_mutex_t s_completion_lock = PTHREAD_MUTEX_INITIALIZER;

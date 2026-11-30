@@ -161,11 +161,16 @@ static FILE* g_files[FS_MAX];
 static uint8_t g_fd_usm[FS_MAX];
 
 /* ---- Direct ISO9660 streaming VFS ($PS3_ISO_PATH) ---- */
+struct IsoExtent {
+    uint64_t offset = 0;
+    uint64_t size = 0;
+};
 struct IsoNode {
     std::string name;
     uint64_t offset = 0;
     uint64_t size = 0;
     bool is_dir = false;
+    std::vector<IsoExtent> extents;
     std::vector<std::string> children;
 };
 struct IsoFd {
@@ -173,6 +178,7 @@ struct IsoFd {
     uint64_t base_off = 0;
     uint64_t size = 0;
     uint64_t pos = 0;
+    const std::vector<IsoExtent>* extents = nullptr;
 };
 struct IsoDirHandle {
     bool active = false;
@@ -238,15 +244,23 @@ static void iso_scan_dir(FILE* f, uint32_t lba, uint32_t len, const std::string&
                 bool is_dir = (flags & 2) != 0;
                 std::string full = prefix.empty() ? raw : (prefix + "/" + raw);
                 std::string key = iso_norm_key(full);
-                IsoNode node;
-                node.name = raw;
-                node.offset = (uint64_t)elba * 2048ULL;
-                node.size = elen;
-                node.is_dir = is_dir;
-                g_iso_nodes[key] = node;
-                g_iso_nodes[pkey].children.push_back(key);
-                if (is_dir && _stricmp(raw.c_str(), "PS3_UPDATE") != 0) {
-                    iso_scan_dir(f, elba, elen, full);
+                auto it = g_iso_nodes.find(key);
+                if (!is_dir && it != g_iso_nodes.end() && !it->second.is_dir) {
+                    /* ISO9660 multi-extent file (e.g. >1 GB PS3 archives like cars3.p3r) */
+                    it->second.extents.push_back({ (uint64_t)elba * 2048ULL, (uint64_t)elen });
+                    it->second.size += (uint64_t)elen;
+                } else {
+                    IsoNode node;
+                    node.name = raw;
+                    node.offset = (uint64_t)elba * 2048ULL;
+                    node.size = elen;
+                    node.is_dir = is_dir;
+                    if (!is_dir) node.extents.push_back({ (uint64_t)elba * 2048ULL, (uint64_t)elen });
+                    g_iso_nodes[key] = std::move(node);
+                    g_iso_nodes[pkey].children.push_back(key);
+                    if (is_dir && _stricmp(raw.c_str(), "PS3_UPDATE") != 0) {
+                        iso_scan_dir(f, elba, elen, full);
+                    }
                 }
             }
         }
@@ -353,7 +367,7 @@ static void cellFsOpen(ppu_context* ctx)
         if (!f) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
         int fd = fd_alloc_file(f);
         if (fd < 0) { fclose(f); ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
-        g_iso_fd[fd] = { true, node->offset, node->size, 0 };
+        g_iso_fd[fd] = { true, node->offset, node->size, 0, &node->extents };
         iso_seek64(f, (int64_t)node->offset, SEEK_SET);
         if (fd_ptr) vm_write32(fd_ptr, (uint32_t)fd);
         strncpy(g_fd_path[fd], gpath, sizeof g_fd_path[fd] - 1);
@@ -576,14 +590,35 @@ static void cellFsRead(ppu_context* ctx)
         if (ppu_vm_size && (uint64_t)buf + nbytes > ppu_vm_size) nbytes = ppu_vm_size - buf;
         uint64_t rem = g_iso_fd[fd].pos < g_iso_fd[fd].size ? (g_iso_fd[fd].size - g_iso_fd[fd].pos) : 0;
         if (nbytes > rem) nbytes = rem;
-        size_t n = 0;
+        size_t total = 0;
         if (nbytes > 0) {
             fs_prefault(buf, nbytes);
-            iso_seek64(g_files[fd], (int64_t)(g_iso_fd[fd].base_off + g_iso_fd[fd].pos), SEEK_SET);
-            n = fread(vm_base + buf, 1, (size_t)nbytes, g_files[fd]);
-            g_iso_fd[fd].pos += n;
+            if (g_iso_fd[fd].extents && g_iso_fd[fd].extents->size() > 1) {
+                uint64_t cur = g_iso_fd[fd].pos;
+                uint64_t left = nbytes;
+                uint64_t e_start = 0;
+                for (const auto& ex : *g_iso_fd[fd].extents) {
+                    uint64_t e_end = e_start + ex.size;
+                    if (cur < e_end && left > 0) {
+                        uint64_t in_ex = cur - e_start;
+                        uint64_t take = ex.size - in_ex;
+                        if (take > left) take = left;
+                        iso_seek64(g_files[fd], (int64_t)(ex.offset + in_ex), SEEK_SET);
+                        size_t got = fread(vm_base + buf + total, 1, (size_t)take, g_files[fd]);
+                        total += got;
+                        cur += got;
+                        left -= got;
+                        if (got < take) break;
+                    }
+                    e_start = e_end;
+                }
+            } else {
+                iso_seek64(g_files[fd], (int64_t)(g_iso_fd[fd].base_off + g_iso_fd[fd].pos), SEEK_SET);
+                total = fread(vm_base + buf, 1, (size_t)nbytes, g_files[fd]);
+            }
+            g_iso_fd[fd].pos += total;
         }
-        if (nread_ptr) vm_write64(nread_ptr, n);
+        if (nread_ptr) vm_write64(nread_ptr, total);
         ctx->gpr[3] = CELL_OK;
         return;
     }
@@ -761,8 +796,13 @@ static void cellFsLseek(ppu_context* ctx)
     if (getenv("FS_CALLER")) { char w[64]="?"; ppu_guest_caller(w,sizeof w);
         fprintf(stderr, "[fs] lseek fd=%d off=%lld whence=%u  (by %s)\n", fd, (long long)off, wh, w); }
     int worigin = (wh == CELL_FS_SEEK_END) ? SEEK_END : (wh == CELL_FS_SEEK_CUR) ? SEEK_CUR : SEEK_SET;
-    fseek(g_files[fd], (long)off, worigin);
-    long p = ftell(g_files[fd]);
+#ifdef _WIN32
+    _fseeki64(g_files[fd], off, worigin);
+    int64_t p = _ftelli64(g_files[fd]);
+#else
+    fseeko(g_files[fd], (off_t)off, worigin);
+    int64_t p = (int64_t)ftello(g_files[fd]);
+#endif
     if (pos_ptr) vm_write64(pos_ptr, (uint64_t)p);
     ctx->gpr[3] = CELL_OK;
 }
@@ -826,10 +866,17 @@ static void cellFsFstat(ppu_context* ctx)
     }
     if (getenv("FS_CALLER")) { char w[64]="?"; ppu_guest_caller(w,sizeof w);
         fprintf(stderr, "[fs] fstat fd=%d  (by %s)\n", fd, w); }
-    long cur = ftell(g_files[fd]);
-    fseek(g_files[fd], 0, SEEK_END);
-    long sz = ftell(g_files[fd]);
-    fseek(g_files[fd], cur, SEEK_SET);
+#ifdef _WIN32
+    int64_t cur = _ftelli64(g_files[fd]);
+    _fseeki64(g_files[fd], 0, SEEK_END);
+    int64_t sz = _ftelli64(g_files[fd]);
+    _fseeki64(g_files[fd], cur, SEEK_SET);
+#else
+    int64_t cur = (int64_t)ftello(g_files[fd]);
+    fseeko(g_files[fd], 0, SEEK_END);
+    int64_t sz = (int64_t)ftello(g_files[fd]);
+    fseeko(g_files[fd], (off_t)cur, SEEK_SET);
+#endif
     /* FS_FSTAT_CAP=<bytes>: DIAGNOSTIC. Report a smaller size than the file
      * has. You Don't Know Jack reads a 100 KB archive whole but only probes
      * (open/fstat/close) its 500 KB and 2.4 MB ones; if that branch is driven

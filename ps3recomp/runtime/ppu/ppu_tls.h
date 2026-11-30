@@ -23,9 +23,9 @@
       * EVERY access to an extern thread-local -- ~200k sites in the lifted PPU code (the g_trampoline_fn drain after
       * each call). require_constant_initialization tells it the object needs no dynamic init (clang ENFORCES that
       * at every definition: a non-constant initializer is a compile error), so the guard goes. C ignores it. */
-#    define PPU_THREAD_LOCAL __attribute__((require_constant_initialization)) __declspec(thread)
+#    define PPU_THREAD_LOCAL __attribute__((require_constant_initialization)) __thread
 #  elif defined(_MSC_VER)
-#    define PPU_THREAD_LOCAL __declspec(thread)
+#    define PPU_THREAD_LOCAL __thread
 #  else
 #    define PPU_THREAD_LOCAL __thread
 #  endif

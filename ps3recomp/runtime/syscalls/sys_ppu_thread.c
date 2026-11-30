@@ -10,7 +10,7 @@
  * and holding whatever it held. Arm a jump in the thread proc and unwind to it
  * instead. PS3_NO_THREAD_EXIT_UNWIND=1 restores the old behaviour. */
 #if defined(_WIN32)
-#  define PPU_TLS __declspec(thread)
+#  define PPU_TLS __thread
 #else
 #  define PPU_TLS __thread
 #endif
@@ -1796,6 +1796,34 @@ static void fz_dump(const char* why)
     fprintf(stderr, "[FREEZE] ===== end dump =====\n");
     if (g_ps3_fz_title_dump) g_ps3_fz_title_dump(why);
     if (g_ps3_fz_spurs_dump) g_ps3_fz_spurs_dump(why);   /* v103B: every SPURS workload + lane */
+    fflush(stderr);
+}
+
+void ps3_dump_thread_stacks(const char* tag)
+{
+    extern uint8_t* vm_base;
+    fprintf(stderr, "[RAMAPORT-STACK:%s] logbuf=\"%.200s\"\n",
+            tag ? tag : "", vm_base ? (const char*)(vm_base + 0x009F3470u) : "");
+    for (int i = 0; i < 12; i++) {
+        if (g_ppu_threads[i].state == 0) continue;
+        ppu_context* c = &g_ppu_threads[i].ctx;
+        uint32_t sp = (uint32_t)c->gpr[1];
+        fprintf(stderr, "  tid=%d %-18s lr=0x%08X sp=0x%08X r3=0x%08X r4=0x%08X r5=0x%08X\n",
+                i + 1, g_ppu_threads[i].name, (uint32_t)c->lr, sp,
+                (uint32_t)c->gpr[3], (uint32_t)c->gpr[4], (uint32_t)c->gpr[5]);
+        if (sp >= 0x00010000u && sp < 0xF0000000u) {
+            fprintf(stderr, "    chain:");
+            uint32_t cur = sp;
+            for (int f = 0; f < 16; f++) {
+                uint32_t next = vm_read32(cur + 4);
+                uint32_t lr = vm_read32(cur + 0x14);
+                fprintf(stderr, " 0x%08X", lr);
+                if (!next || next <= cur || next - cur > 0x100000u || next >= 0xF0000000u) break;
+                cur = next;
+            }
+            fprintf(stderr, "\n");
+        }
+    }
     fflush(stderr);
 }
 

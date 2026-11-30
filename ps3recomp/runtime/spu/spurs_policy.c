@@ -180,7 +180,7 @@ extern int spu_run_with_halt(void (*)(spu_context*), spu_context*);
  * counts right after the run. */
 #ifndef SPU_PM_TLS
 #ifdef _MSC_VER
-#define SPU_PM_TLS __declspec(thread)
+#define SPU_PM_TLS __thread
 #else
 #define SPU_PM_TLS _Thread_local
 #endif

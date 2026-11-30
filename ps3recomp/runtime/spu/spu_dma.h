@@ -367,7 +367,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
           ps3_ftl(3, (uint32_t)ea, size); }
     {   extern
 #if defined(_MSC_VER)
-        __declspec(thread)
+        __thread
 #else
         __thread
 #endif

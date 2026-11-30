@@ -68,7 +68,7 @@ static void spu_deploy_image(spu_context* ctx, uint32_t img_ea)
  * tools/spu_fasttail.py). Thread-local and set only while a lifted raw SPU
  * thread runs: SPURS jobs/policies keep the trampoline and its hooks. */
 #if defined(_MSC_VER)
-__declspec(thread) int g_spu_fast_tail = 0;
+__thread int g_spu_fast_tail = 0;
 #else
 __thread int g_spu_fast_tail = 0;
 #endif
@@ -130,7 +130,7 @@ void spu_lifted_thread_run(spu_context* ctx, spu_lifted_thread_result* out)
      * drains the tail-transfer chain when it returns normally. */
     { extern
 #ifdef _MSC_VER
-      __declspec(thread)
+      __thread
 #else
       _Thread_local
 #endif

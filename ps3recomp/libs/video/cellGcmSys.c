@@ -2360,8 +2360,12 @@ static void gcm_rsx_process_fifo_unlocked(void)
                       fprintf(stderr, "[subch7] method=0x%04X data=0x%08X\n",
                               m, vm_read32(dea)); }
                 if (subch == 7 && m == 0x0B00u) {
+                    u32 arg = vm_read32(dea);
                     extern void rsx_raise_user_cmd(u32 arg);
-                    rsx_raise_user_cmd(vm_read32(dea));
+                    extern void cellGcmQueueUserCommand(u32 cmd);
+                    rsx_raise_user_cmd(arg);
+                    if (s_user_handler_opd)
+                        cellGcmQueueUserCommand(arg);
                     continue;
                 }
                 /* GCM_SUBCH1_3D=1: treat subchannel 1 as the 3D object too.

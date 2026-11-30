@@ -296,7 +296,7 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
      * priority it woke late whenever the frame was busy -> missed blocks = stutter. Boost it
      * once to HIGHEST (it sleeps between events, so it cannot starve anything). AUDIO_BOOST=0 off. */
 #ifdef _WIN32
-    { static __declspec(thread) int t_boosted = 0;
+    { static __thread int t_boosted = 0;
       if (!t_boosted && queue_id >= 1 && queue_id <= SYS_EVENT_QUEUE_MAX) {
           extern int cellAudio_is_notify_key(uint64_t key);
           static int on = -1; if (on < 0) { const char* e = getenv("AUDIO_BOOST"); on = (e && *e == '0') ? 0 : 1; }

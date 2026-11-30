@@ -176,7 +176,9 @@ impl App {
     }
 
     fn setup(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
-        self.cache = Some(Arc::new(ImageCache::new(wake)));
+        let cache = Arc::new(ImageCache::new(wake));
+        self.icon = Some(cache.load(include_bytes!("../../../assets/ramaport-launcher.png").as_slice()));
+        self.cache = Some(cache);
         self.reload_artwork();
     }
 
@@ -191,24 +193,17 @@ impl App {
 
         let src = PathBuf::from(self.settings.game_dir.trim());
         let is_iso = is_iso_file(&src);
-        let (cover_bytes, icon_bytes) = if is_iso {
-            (
-                iso::read_file(&src, "PS3_GAME/PIC1.PNG").ok(),
-                iso::read_file(&src, "PS3_GAME/ICON0.PNG").ok(),
-            )
+        let cover_bytes = if is_iso {
+            iso::read_file(&src, "PS3_GAME/PIC1.PNG").ok()
         } else {
             let ps3_game = if src.join("PS3_GAME").is_dir() {
                 src.join("PS3_GAME")
             } else {
                 src.clone()
             };
-            (
-                fs::read(ps3_game.join("PIC1.PNG")).ok(),
-                fs::read(ps3_game.join("ICON0.PNG")).ok(),
-            )
+            fs::read(ps3_game.join("PIC1.PNG")).ok()
         };
         self.cover = cover_bytes.map(|b| cache.load(b));
-        self.icon = icon_bytes.map(|b| cache.load(b));
 
         if !src.as_os_str().is_empty() && (is_iso || src.is_dir()) {
             let load_gen = self.backdrop_gen;
@@ -388,6 +383,14 @@ impl App {
             .next()
             .unwrap_or("60");
         let mut cmd = Command::new(&game_exe);
+        let log_path = profile_dir().join("game.log");
+        let _ = fs::create_dir_all(profile_dir());
+        if let Ok(log_file) = fs::File::create(&log_path)
+            && let Ok(err_file) = log_file.try_clone()
+        {
+            cmd.stdout(std::process::Stdio::from(log_file))
+                .stderr(std::process::Stdio::from(err_file));
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

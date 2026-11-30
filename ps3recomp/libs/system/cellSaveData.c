@@ -571,6 +571,63 @@ static u32 savedata_file_type(const char* save_path, const char* name)
          ? CELL_SAVEDATA_FILETYPE_SECUREFILE : t;
 }
 
+static int pfd_index(const char* save_path, const char* name)
+{
+    char path[1024];
+    pfd_path(save_path, path, sizeof(path));
+    FILE* fp = fopen(path, "rb");
+    if (!fp) return -1;
+    char line[256];
+    int idx = 0, found = -1;
+    while (fgets(line, sizeof(line), fp)) {
+        size_t n = strlen(line);
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+        if (strcmp(line, name) == 0) { found = idx; break; }
+        idx++;
+    }
+    fclose(fp);
+    return found;
+}
+
+static int savedata_file_rank(const char* save_path, const CellSaveDataFileStat* f)
+{
+    switch (f->fileType) {
+    case CELL_SAVEDATA_FILETYPE_CONTENT_ICON0: return 0;
+    case CELL_SAVEDATA_FILETYPE_CONTENT_ICON1: return 1;
+    case CELL_SAVEDATA_FILETYPE_CONTENT_PIC1:  return 2;
+    case CELL_SAVEDATA_FILETYPE_CONTENT_SND0:  return 3;
+    case CELL_SAVEDATA_FILETYPE_SECUREFILE: {
+        int idx = pfd_index(save_path, f->fileName);
+        return 100 + (idx >= 0 ? idx : 999);
+    }
+    default:
+        return 2000;
+    }
+}
+
+/* Sort enumerated files into PS3 order: content files (ICON0.PNG, ...) first,
+ * then secure files in PARAM.PFD creation order, then normal files. Titles such
+ * as Cars: Race-O-Rama index statGet->fileList positionally ([0]=ICON0.PNG,
+ * [1]=0_HEADER.DAT, [2]=0_DATA.DAT) and reject alphabetical NTFS order. */
+static void sort_save_files(const char* save_path, CellSaveDataFileStat* fileList, u32 count)
+{
+    if (!fileList || count <= 1) return;
+    for (u32 i = 1; i < count; i++) {
+        CellSaveDataFileStat cur = fileList[i];
+        int cur_rank = savedata_file_rank(save_path, &cur);
+        u32 j = i;
+        while (j > 0) {
+            int prev_rank = savedata_file_rank(save_path, &fileList[j - 1]);
+            if (prev_rank < cur_rank ||
+                (prev_rank == cur_rank && strcmp(fileList[j - 1].fileName, cur.fileName) <= 0))
+                break;
+            fileList[j] = fileList[j - 1];
+            j--;
+        }
+        fileList[j] = cur;
+    }
+}
+
 /* Enumerate files in a save directory. Returns count, fills fileList up to max. */
 static u32 enumerate_save_files(const char* save_path,
                                  CellSaveDataFileStat* fileList, u32 max)
@@ -653,6 +710,8 @@ static u32 enumerate_save_files(const char* save_path,
     }
 #endif
 
+    u32 stored = count < max ? count : max;
+    sort_save_files(save_path, fileList, stored);
     return count;
 }
 
@@ -1124,6 +1183,8 @@ s32 cellSaveDataListLoad2(u32 version, CellSaveDataSetList* setList,
     }
 
     s32 result = savedata_execute(selectedDir, 0, setBuf, funcStat, funcFile, userdata);
+    printf("[cellSaveData] ListLoad2('%s') -> 0x%08X\n", selectedDir, (unsigned)result);
+    fflush(stdout);
     free(dirList);
     return result;
 }
@@ -1325,7 +1386,8 @@ s32 cellSaveDataAutoLoad2(u32 version, const char* dirName,
 
 s32 cellSaveDataDelete2(u32 container)
 {
-    printf("[cellSaveData] Delete2(container=%u)\n", container);
+    printf("[cellSaveData] Delete2(container=%u) -> CELL_OK\n", container);
+    fflush(stdout);
 
     /* Without a directory name we can't delete anything meaningful.
        This variant typically shows a UI for deletion - just succeed. */
@@ -1561,12 +1623,33 @@ void ps3_savedata_list_auto_load(ppu_context* ctx)
         (u32)ctx->gpr[10], (void*)(uintptr_t)savedata_arg9(ctx));
 }
 
+/* ListAutoSave's ninth argument is in the guest parameter save area. */
+static void hle_cellSaveDataListAutoSave(ppu_context* ctx)
+{
+    u32 version = (u32)ctx->gpr[3];
+    u32 errDialog = (u32)ctx->gpr[4];
+    CellSaveDataSetList* setList = (CellSaveDataSetList*)(uintptr_t)(u32)ctx->gpr[5];
+    CellSaveDataSetBuf* setBuf = (CellSaveDataSetBuf*)(uintptr_t)(u32)ctx->gpr[6];
+    CellSaveDataFixedCallback funcFixed = (CellSaveDataFixedCallback)(uintptr_t)(u32)ctx->gpr[7];
+    CellSaveDataStatCallback funcStat = (CellSaveDataStatCallback)(uintptr_t)(u32)ctx->gpr[8];
+    CellSaveDataFileCallback funcFile = (CellSaveDataFileCallback)(uintptr_t)(u32)ctx->gpr[9];
+    void* userdata = (void*)(uintptr_t)savedata_arg9(ctx);
+    printf("[cellSaveData] ListAutoSave(version=%u, errDialog=%u)\n", version, errDialog);
+    s32 r = (errDialog > 2) ? CELL_SAVEDATA_ERROR_PARAM
+                            : savedata_fixed(1, setList, setBuf, funcFixed, funcStat, funcFile, userdata);
+    printf("[cellSaveData] ListAutoSave -> 0x%08X\n", (unsigned)r);
+    fflush(stdout);
+    ctx->gpr[3] = (uint64_t)(int64_t)r;
+}
+
 void cellSaveData_register_ctx_handlers(void)
 {
     /* Overrides the generated 8-arg registration: ctx handlers are dispatched
      * before the generic table. */
     ps3_hle_register_ctx(0xCDC6AEFDu, "cellSaveDataUserAutoLoad",
                          hle_cellSaveDataUserAutoLoad);
+    ps3_hle_register_ctx(0x4DD03A4Eu, "cellSaveDataListAutoSave",
+                         hle_cellSaveDataListAutoSave);
 }
 
 s32 cellSaveDataUserAutoLoad(u32 version, u32 userId, const char* dirName,

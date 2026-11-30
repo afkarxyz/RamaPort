@@ -26,15 +26,15 @@ fn repeat_import_keeps_both_slots_and_reserves_builtin_names() {
     let slots = tmp.path().join("slots");
     let src = tmp.path().join("source");
     write_save(&src, b"first");
-    let first = import_save(&src, &slots, "BLUS30319-0").unwrap();
+    let first = import_save(&src, &slots, "BLUS30319-0", Region::Usa).unwrap();
     write_save(&src, b"second");
-    let second = import_save(&src, &slots, "BLUS30319-0").unwrap();
+    let second = import_save(&src, &slots, "BLUS30319-0", Region::Usa).unwrap();
     assert_ne!(first, second);
     for (id, data) in [(first, b"first".as_slice()), (second, b"second".as_slice())] {
         assert_eq!(fs::read(slots.join(id).join("BLUS30319-0/0_DATA.DAT")).unwrap(), data);
     }
     for reserved in ["DEFAULT", "builtin_100"] {
-        let id = import_save(&src, &slots, reserved).unwrap();
+        let id = import_save(&src, &slots, reserved, Region::Usa).unwrap();
         assert!(!id.eq_ignore_ascii_case(reserved));
     }
 }
@@ -50,7 +50,7 @@ fn export_round_trip_preserves_files_and_existing_backup() {
     fs::write(src.join("0_DATA.DAT"), b"new").unwrap();
     assert_eq!(export_save(&src, &target).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
     let slots = tmp.path().join("slots");
-    let id = import_save(&target, &slots, "restored").unwrap();
+    let id = import_save(&target, &slots, "restored", Region::Usa).unwrap();
     let restored = slots.join(id).join("BLUS30319-0");
     assert_eq!(fs::read(restored.join("0_DATA.DAT")).unwrap(), b"original");
     assert_eq!(fs::read(restored.join("ICON0.PNG")).unwrap(), b"icon");
@@ -64,7 +64,7 @@ fn incomplete_save_leaves_no_slot_or_export() {
     let src = tmp.path().join("source");
     write_save(&src, b"part");
     fs::remove_file(src.join("0_HEADER.DAT")).unwrap();
-    assert!(import_save(&src, &slots, "partial").is_err());
+    assert!(import_save(&src, &slots, "partial", Region::Usa).is_err());
     assert_eq!(fs::read_dir(slots).unwrap().count(), 0);
     let target = tmp.path().join("BLUS30319-0");
     assert!(export_save(&src, &target).is_err());
@@ -77,14 +77,16 @@ fn source_checks_title_and_required_files_from_both_folder_layouts() {
     let game = tmp.path().join("PS3_GAME");
     let usr = game.join("USRDIR");
     fs::create_dir_all(&usr).unwrap();
-    fs::write(usr.join("EBOOT.elf"), b"exe").unwrap();
+    let mut elf = [0; 64];
+    elf[..4].copy_from_slice(b"\x7fELF");
+    fs::write(usr.join("EBOOT.elf"), elf).unwrap();
     assert!(!is_valid_source(tmp.path()));
     for name in ["CARS3.prx", "CARS3.P3R"] {
-        fs::write(usr.join(name), b"data").unwrap();
+        fs::write(usr.join(name), elf).unwrap();
     }
     let sfo = game.join("PARAM.SFO");
     fs::write(&sfo, disc_metadata(b"BLUS30319")).unwrap();
-    assert_eq!(resolve_game_paths(&game), resolve_game_paths(tmp.path()));
+    assert_eq!(Disc::open(&game), Disc::open(tmp.path()));
     assert!(is_valid_source(&game));
     let mut other = disc_metadata(b"BLUS00000");
     other.extend_from_slice(b"BLUS30319");
@@ -115,4 +117,54 @@ fn settings_round_trip_and_invalid_control_maps_restore_default_bindings() {
         fs::write(&ini, format!("pad_map={invalid}\n")).unwrap();
         assert_eq!(Settings::load(&ini).pad_map, DEFAULT_PAD_MAP);
     }
+}
+
+#[test]
+fn european_raw_folder_uses_its_own_cache_and_original_disc_root() {
+    let tmp = tempdir().unwrap();
+    let game = tmp.path().join("PS3_GAME");
+    let usr = game.join("USRDIR");
+    fs::create_dir_all(&usr).unwrap();
+    for name in ["EBOOT.BIN", "CARS3.SPRX", "CARS3.P3R"] {
+        fs::write(usr.join(name), b"disc input").unwrap();
+    }
+    fs::write(game.join("PARAM.SFO"), disc_metadata(b"BLES00620")).unwrap();
+    let disc = Disc::open(&game).unwrap();
+    assert_eq!(disc.region, Region::Europe);
+    assert_eq!(Disc::open(tmp.path()).unwrap(), disc);
+    let cache = tmp.path().join("cache");
+    let mut elf = [0; 64];
+    elf[..4].copy_from_slice(b"\x7fELF");
+    for region in [Region::Usa, Region::Europe] {
+        let dir = cache.join(region.id());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("EBOOT.elf"), elf).unwrap();
+        fs::write(dir.join("CARS3.prx"), elf).unwrap();
+        if region == Region::Usa {
+            assert!(disc.prepare(&cache, None).is_err());
+        }
+    }
+    let files = disc.prepare(&cache, None).unwrap();
+    assert_eq!(files.root, tmp.path());
+    assert!(files.iso.is_none());
+    assert_eq!(files.eboot, cache.join("BLES00620/EBOOT.elf"));
+    assert_eq!(files.prx, cache.join("BLES00620/CARS3.prx"));
+    assert!(!usr.join("EBOOT.elf").exists());
+    fs::write(usr.join("CARS3.prx"), elf).unwrap();
+    assert_eq!(disc.prepare(&cache, None).unwrap().prx, usr.join("CARS3.prx"));
+    fs::write(cache.join("BLES00620/EBOOT.elf"), []).unwrap();
+    assert!(disc.prepare(&cache, None).is_err());
+}
+
+#[test]
+fn european_save_round_trips_with_the_european_directory_name() {
+    let tmp = tempdir().unwrap();
+    let src = tmp.path().join("BLES00620-0");
+    let slots = tmp.path().join("slots");
+    write_save(&src, b"Europe");
+    let id = import_save(&src, &slots, "My save", Region::Europe).unwrap();
+    let target = tmp.path().join("backup/BLES00620-0");
+    fs::create_dir(target.parent().unwrap()).unwrap();
+    export_save(&slots.join(id).join(Region::Europe.save_name()), &target).unwrap();
+    assert_eq!(fs::read(target.join("0_DATA.DAT")).unwrap(), b"Europe");
 }

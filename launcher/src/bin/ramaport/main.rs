@@ -2,6 +2,7 @@
 
 mod astryx;
 mod backdrops;
+mod disc;
 mod icons;
 mod iso;
 mod kit;
@@ -24,10 +25,11 @@ use rune::{
 };
 
 use crate::astryx::TableState;
+use crate::disc::{Disc, LaunchFiles, Media, Region};
 use crate::trophies::Trophy;
 use crate::updater::UpdateInfo;
 
-const SOURCE_HINT: &str = "Select the decrypted Cars: Race-O-Rama (BLUS30319) ISO or an extracted PS3_GAME folder with EBOOT.elf, CARS3.prx and CARS3.P3R in USRDIR.";
+const SOURCE_HINT: &str = "Select a decrypted Cars: Race-O-Rama disc ISO or an extracted game folder (USA BLUS30319 or Europe BLES00620). The folder needs CARS3.P3R and the original or decrypted executables in USRDIR.";
 
 const DEFAULT_PAD_MAP: [usize; 15] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
 /// PS3 digital bit index (0..15) for each of the 15 DualShock/Xbox buttons in `DUALSHOCK_ART` order.
@@ -346,6 +348,7 @@ struct App {
     settings_path: PathBuf,
     source_edit: TextEdit,
     menu: Option<String>,
+    region: Region,
     slots: Vec<SaveSlot>,
     trophies: Option<Result<Vec<Trophy>, String>>,
     trophies_source: String,
@@ -385,7 +388,9 @@ impl App {
             settings.game_dir.clear();
         }
         let source_edit = TextEdit::new(&settings.game_dir);
-        let ready = is_valid_source(Path::new(&settings.game_dir));
+        let disc = Disc::open(Path::new(&settings.game_dir));
+        let ready = disc.is_some();
+        let region = disc.map_or(Region::Usa, |d| d.region);
         let smoke = match smoke_page.as_deref() {
             Some("welcome") => Some(Page::Welcome),
             Some("garage") => Some(Page::Garage),
@@ -410,7 +415,10 @@ impl App {
             };
             ToastNotice { id: 1, title, detail, error: true }
         });
-        let slots = discover_save_slots();
+        let slots = discover_save_slots(region);
+        if !slots.iter().any(|s| s.id == settings.save_slot) {
+            settings.save_slot = "default".into();
+        }
         let unlocked_trophies = slots
             .iter()
             .find(|s| s.id == settings.save_slot)
@@ -431,6 +439,7 @@ impl App {
             settings_path,
             source_edit,
             menu: None,
+            region,
             slots,
             trophies: None,
             trophies_source: String::new(),
@@ -593,14 +602,9 @@ impl App {
 
     /// The game a valid source holds, shown beside the source field.
     fn source_identity(&self) -> Option<String> {
-        let src = PathBuf::from(self.source_edit.text.trim());
-        if is_iso_file(&src) && iso::is_valid_ps3_iso(&src) {
-            Some("Cars: Race-O-Rama · BLUS30319 · ISO".to_owned())
-        } else if is_valid_game_dir(&src) {
-            Some("Cars: Race-O-Rama · BLUS30319 · Folder".to_owned())
-        } else {
-            None
-        }
+        let disc = Disc::open(Path::new(self.source_edit.text.trim()))?;
+        let kind = match disc.media { Media::Folder(_) => "Folder", Media::Iso(_) => "ISO" };
+        Some(format!("Cars: Race-O-Rama · {} · {kind}", disc.region.id()))
     }
 
     fn save_settings(&mut self) {
@@ -613,6 +617,11 @@ impl App {
     }
 
     fn persist_source(&mut self, src: String) -> bool {
+        let previous_region = self.region;
+        let previous_slot = self.settings.save_slot.clone();
+        if let Some(disc) = Disc::open(Path::new(&src)) {
+            self.set_region(disc.region);
+        }
         let previous = std::mem::replace(&mut self.settings.game_dir, src);
         match self.settings.save(&self.settings_path) {
             Ok(()) => {
@@ -623,6 +632,8 @@ impl App {
             }
             Err(e) => {
                 self.settings.game_dir = previous;
+                self.settings.save_slot = previous_slot;
+                self.set_region(previous_region);
                 self.push_toast("Could Not Save Settings", Some(e.to_string()), true);
                 false
             }
@@ -789,8 +800,15 @@ impl App {
         });
     }
 
+    fn set_region(&mut self, region: Region) {
+        if self.region != region {
+            self.region = region;
+            self.refresh_slots();
+        }
+    }
+
     fn refresh_slots(&mut self) {
-        self.slots = discover_save_slots();
+        self.slots = discover_save_slots(self.region);
         if !self.slots.iter().any(|s| s.id == self.settings.save_slot) {
             self.settings.save_slot = "default".to_owned();
         }
@@ -821,7 +839,13 @@ impl App {
             .and_then(|n| n.to_str())
             .unwrap_or("Imported Save")
             .to_owned();
-        let slot_id = match import_save(&dir, &save_slots_dir(), &raw_name) {
+        if [Region::Usa, Region::Europe].into_iter().any(|region| {
+            region != self.region && raw_name.eq_ignore_ascii_case(region.save_name())
+        }) {
+            self.push_toast("Different Save Region", Some("Select the matching game source first.".into()), true);
+            return;
+        }
+        let slot_id = match import_save(&dir, &save_slots_dir(self.region), &raw_name, self.region) {
             Ok(id) => id,
             Err(e) => {
                 self.push_toast("Could Not Import Save", Some(e.to_string()), true);
@@ -841,12 +865,12 @@ impl App {
         else {
             return;
         };
-        let src_dir = slot.root.join("BLUS30319-0");
+        let src_dir = slot.root.join(self.region.save_name());
         if !src_dir.is_dir() {
-            self.push_toast("Could Not Export Save", Some("This slot has no BLUS30319-0 save yet.".to_owned()), true);
+            self.push_toast("Could Not Export Save", Some(format!("This slot has no {} save yet.", self.region.id())), true);
             return;
         }
-        let target = dest.join("BLUS30319-0");
+        let target = dest.join(self.region.save_name());
         match export_save(&src_dir, &target) {
             Ok(()) => self.push_toast("Save Exported", Some(target.display().to_string()), false),
             Err(e) => self.push_toast("Could Not Export Save", Some(e.to_string()), true),
@@ -879,7 +903,7 @@ impl App {
         if !src.as_os_str().is_empty() && (is_iso || src.is_dir()) {
             let load_gen = self.backdrop_gen;
             let handle = self.handle.clone();
-            let cache_dir = backdrops_cache_dir();
+            let cache_dir = profile_dir().join("backdrops").join(self.region.id());
             thread::spawn(move || {
                 let raw_list = backdrops::load_all_backdrops(&src, is_iso, &cache_dir);
                 let mut loaded = Vec::with_capacity(raw_list.len());
@@ -956,7 +980,7 @@ impl App {
 
     fn pick_iso(&mut self) {
         if let Some(file) = rfd::FileDialog::new()
-            .set_title("Select Cars: Race-O-Rama (BLUS30319) PS3 ISO")
+            .set_title("Select Cars: Race-O-Rama (USA / Europe) PS3 ISO")
             .add_filter("PS3 Disc Image (*.iso)", &["iso"])
             .pick_file()
         {
@@ -966,7 +990,7 @@ impl App {
 
     fn pick_folder(&mut self) {
         if let Some(dir) = rfd::FileDialog::new()
-            .set_title("Select Cars: Race-O-Rama (BLUS30319) Folder")
+            .set_title("Select Cars: Race-O-Rama (USA / Europe) Folder")
             .pick_folder()
         {
             self.choose_source(&dir);
@@ -989,57 +1013,34 @@ impl App {
             return;
         }
         let src = PathBuf::from(self.source_edit.text.trim());
-        if !is_valid_source(&src) {
+        let Some(disc) = Disc::open(&src) else {
             self.push_toast("Invalid Game Source", Some(SOURCE_HINT.to_owned()), true);
             return;
-        }
+        };
+        self.set_region(disc.region);
         self.settings.game_dir = src.to_string_lossy().into_owned();
         let _ = self.settings.save(&self.settings_path);
         let Some(game_exe) = find_game_exe() else {
             self.report("RamaPortGame.exe was not found next to RamaPort.exe", true);
             return;
         };
-        if is_iso_file(&src) {
-            let cache_dir = iso_cache_dir();
-            let cached_elf = cache_dir.join("EBOOT.elf");
-            let cached_prx = cache_dir.join("CARS3.prx");
-            if cached_elf.is_file() && cached_prx.is_file() {
-                self.spawn_game(game_exe, cache_dir, cached_elf, Some(src));
-                return;
-            }
-            self.preparing = true;
-            self.error = false;
-            self.status = "Preparing EBOOT.elf from ISO…".to_owned();
-            let handle = self.handle.clone();
-            let iso_clone = src.clone();
-            thread::spawn(move || {
-                let res = prepare_iso_eboot(&iso_clone, &cache_dir);
-                handle.update(move |app, _| {
-                    app.preparing = false;
-                    match res {
-                        Ok((vfs_root, eboot_elf)) => {
-                            app.spawn_game(game_exe, vfs_root, eboot_elf, Some(iso_clone))
-                        }
-                        Err(err) => app.report(err, true),
-                    }
-                });
+        self.preparing = true;
+        self.error = false;
+        self.status = format!("Preparing game executables ({})…", disc.region.id());
+        let handle = self.handle.clone();
+        thread::spawn(move || {
+            let result = disc.prepare(&profile_dir().join("iso_cache"), find_rpcs3_exe().as_deref());
+            handle.update(move |app, _| {
+                app.preparing = false;
+                match result {
+                    Ok(files) => app.spawn_game(game_exe, files),
+                    Err(err) => app.report(err, true),
+                }
             });
-            return;
-        }
-        let Some((vfs_root, eboot_elf)) = resolve_game_paths(&src) else {
-            self.report(SOURCE_HINT, true);
-            return;
-        };
-        self.spawn_game(game_exe, vfs_root, eboot_elf, None);
+        });
     }
 
-    fn spawn_game(
-        &mut self,
-        game_exe: PathBuf,
-        vfs_root: PathBuf,
-        eboot_elf: PathBuf,
-        iso_path: Option<PathBuf>,
-    ) {
+    fn spawn_game(&mut self, game_exe: PathBuf, files: LaunchFiles) {
         let (w, h) = self
             .settings
             .size
@@ -1070,8 +1071,10 @@ impl App {
                 .stdin(std::process::Stdio::piped())
                 .env("RAMAPORT_LAUNCHER_PIPE", "1");
         }
-        cmd.arg(&eboot_elf)
-            .env("PS3_VFS_ROOT", &vfs_root)
+        cmd.arg(&files.eboot)
+            .env("PS3_CARS3_PRX", &files.prx)
+            .env("PS3_VFS_ROOT", &files.root)
+            .env_remove("PS3_ISO_PATH")
             .env("PS3_VERBOSE", "0")
             .env("PS3_TITLE", "Cars: Race-O-Rama")
             .env("PS3_CLEAN_TITLE", "1")
@@ -1160,7 +1163,7 @@ impl App {
             cmd.env("SAVEDATA_ROOT", &slot.root);
             cmd.env("TROPHY_ROOT", &slot.root);
         }
-        if let Some(iso) = &iso_path {
+        if let Some(iso) = &files.iso {
             cmd.env("PS3_ISO_PATH", iso);
         }
         if let Some(dir) = game_exe.parent() {
@@ -1240,26 +1243,6 @@ fn profile_dir() -> PathBuf {
         .join("RamaPort")
 }
 
-fn resolve_game_paths(base: &Path) -> Option<(PathBuf, PathBuf)> {
-    let (root, game) = if base.join("PS3_GAME").is_dir() {
-        (base, base.join("PS3_GAME"))
-    } else if base.file_name()?.to_str()?.eq_ignore_ascii_case("PS3_GAME") {
-        (base.parent()?, base.to_path_buf())
-    } else {
-        return None;
-    };
-    // Some extracted builds omit disc metadata. Check it whenever it is present.
-    match fs::read(game.join("PARAM.SFO")) {
-        Ok(sfo) if !iso::supported_title(&sfo) => return None,
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return None,
-        _ => {}
-    }
-    let usrdir = game.join("USRDIR");
-    ["EBOOT.elf", "CARS3.prx", "CARS3.P3R"].iter()
-        .all(|name| fs::metadata(usrdir.join(name)).is_ok_and(|m| m.is_file() && m.len() > 0))
-        .then(|| (root.to_owned(), usrdir.join("EBOOT.elf")))
-}
-
 fn is_iso_file(path: &Path) -> bool {
     path.is_file()
         && path
@@ -1269,19 +1252,7 @@ fn is_iso_file(path: &Path) -> bool {
 }
 
 fn is_valid_source(path: &Path) -> bool {
-    if is_iso_file(path) {
-        iso::is_valid_ps3_iso(path)
-    } else {
-        is_valid_game_dir(path)
-    }
-}
-
-fn iso_cache_dir() -> PathBuf {
-    profile_dir().join("iso_cache").join("BLUS30319")
-}
-
-fn backdrops_cache_dir() -> PathBuf {
-    profile_dir().join("backdrops").join("BLUS30319")
+    Disc::open(path).is_some()
 }
 
 fn random_backdrop_index(count: usize) -> usize {
@@ -1311,66 +1282,12 @@ fn find_rpcs3_exe() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-fn decrypt_iso_binary(
-    iso_path: &Path,
-    iso_inner: &str,
-    tmp_bin: &Path,
-    out_file: &Path,
-) -> Result<(), String> {
-    if out_file.is_file() {
-        return Ok(());
-    }
-    let bytes = iso::read_file(iso_path, iso_inner)
-        .map_err(|e| format!("Failed to read {iso_inner} from ISO: {e}"))?;
-    fs::write(tmp_bin, bytes).map_err(|e| format!("Failed to write {}: {e}", tmp_bin.display()))?;
-    let Some(rpcs3) = find_rpcs3_exe() else {
-        let _ = fs::remove_file(tmp_bin);
-        return Err(format!("{iso_inner} needs decryption (rpcs3.exe not found)"));
-    };
-    let mut cmd = Command::new(&rpcs3);
-    cmd.args(["--headless", "--decrypt"]).arg(tmp_bin);
-    if let Some(wd) = rpcs3.parent() {
-        cmd.current_dir(wd);
-    }
-    let st = cmd
-        .status()
-        .map_err(|e| format!("Failed to run rpcs3 --decrypt: {e}"))?;
-    let _ = fs::remove_file(tmp_bin);
-    if !st.success() || !out_file.is_file() {
-        return Err(format!("Could not decrypt {iso_inner} from ISO"));
-    }
-    Ok(())
-}
-
-fn prepare_iso_eboot(iso_path: &Path, cache_dir: &Path) -> Result<(PathBuf, PathBuf), String> {
-    fs::create_dir_all(cache_dir).map_err(|e| format!("Failed to create cache dir: {e}"))?;
-    let eboot_elf = cache_dir.join("EBOOT.elf");
-    let cars3_prx = cache_dir.join("CARS3.prx");
-    decrypt_iso_binary(
-        iso_path,
-        "PS3_GAME/USRDIR/EBOOT.BIN",
-        &cache_dir.join("EBOOT.BIN"),
-        &eboot_elf,
-    )?;
-    decrypt_iso_binary(
-        iso_path,
-        "PS3_GAME/USRDIR/CARS3.SPRX",
-        &cache_dir.join("CARS3.SPRX"),
-        &cars3_prx,
-    )?;
-    Ok((cache_dir.to_path_buf(), eboot_elf))
-}
-
-fn is_valid_game_dir(base: &Path) -> bool {
-    resolve_game_paths(base).is_some()
-}
-
 fn auto_detect_game_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
     std::iter::once(dir.join("game"))
         .chain(checkout_root(dir).map(|root| root.join("out/game")))
-        .find(|p| is_valid_game_dir(p))
+        .find(|p| is_valid_source(p))
 }
 
 fn find_game_exe() -> Option<PathBuf> {
@@ -1413,8 +1330,11 @@ fn shadercache_dir() -> Option<PathBuf> {
     find_game_exe()?.parent().map(|d| d.join("shadercache"))
 }
 
-fn save_slots_dir() -> PathBuf {
-    profile_dir().join("save-slots")
+fn save_slots_dir(region: Region) -> PathBuf {
+    match region {
+        Region::Usa => profile_dir().join("save-slots"),
+        Region::Europe => profile_dir().join(region.id()).join("save-slots"),
+    }
 }
 
 fn sanitize_slot_id(name: &str) -> String {
@@ -1506,7 +1426,7 @@ fn builtin_save_template() -> Option<PathBuf> {
         .find(|p| p.join("0_DATA.DAT").is_file() && p.join("0_HEADER.DAT").is_file())
 }
 
-fn discover_save_slots() -> Vec<SaveSlot> {
+fn discover_save_slots(region: Region) -> Vec<SaveSlot> {
     let default_root = savedata_dir();
     let mut slots = vec![SaveSlot {
         id: "default".to_owned(),
@@ -1516,8 +1436,8 @@ fn discover_save_slots() -> Vec<SaveSlot> {
         builtin: false,
     }];
 
-    if let Some(tpl) = builtin_save_template() {
-        let root = save_slots_dir().join("builtin_100");
+    if region == Region::Usa && let Some(tpl) = builtin_save_template() {
+        let root = save_slots_dir(region).join("builtin_100");
         let save_dir = root.join("BLUS30319-0");
         if !save_dir.join("0_DATA.DAT").is_file() {
             let _ = copy_save_dir(&tpl, &save_dir);
@@ -1538,7 +1458,7 @@ fn discover_save_slots() -> Vec<SaveSlot> {
         });
     }
 
-    if let Ok(entries) = fs::read_dir(save_slots_dir()) {
+    if let Ok(entries) = fs::read_dir(save_slots_dir(region)) {
         let mut extras: Vec<SaveSlot> = entries
             .flatten()
             .filter_map(|e| {
@@ -1550,7 +1470,7 @@ fn discover_save_slots() -> Vec<SaveSlot> {
                 if id.starts_with('.') || id.eq_ignore_ascii_case("builtin_100") {
                     return None;
                 }
-                let detail = read_sfo_summary(&p.join("BLUS30319-0"))
+                let detail = read_sfo_summary(&p.join(region.save_name()))
                     .unwrap_or_else(|| "Imported save slot.".to_owned());
                 Some(SaveSlot {
                     label: id.replace('_', " "),
@@ -1567,10 +1487,10 @@ fn discover_save_slots() -> Vec<SaveSlot> {
     slots
 }
 
-fn import_save(src: &Path, slots: &Path, name: &str) -> std::io::Result<String> {
+fn import_save(src: &Path, slots: &Path, name: &str, region: Region) -> std::io::Result<String> {
     fs::create_dir_all(slots)?;
     let staging = tempfile::tempdir_in(slots)?;
-    copy_save_dir(src, &staging.path().join("BLUS30319-0"))?;
+    copy_save_dir(src, &staging.path().join(region.save_name()))?;
     let base = sanitize_slot_id(name);
     for n in 1u64.. {
         let id = if n == 1 { base.clone() } else { format!("{base}_{n}") };
@@ -1590,7 +1510,7 @@ fn import_save(src: &Path, slots: &Path, name: &str) -> std::io::Result<String> 
 fn export_save(src: &Path, target: &Path) -> std::io::Result<()> {
     if target.try_exists()? {
         return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists,
-            "The selected folder already contains BLUS30319-0. Choose a different folder."));
+            "The selected folder already contains this save. Choose a different folder."));
     }
     let parent = target.parent().ok_or_else(|| std::io::Error::other("Missing export folder"))?;
     let staging = tempfile::tempdir_in(parent)?;

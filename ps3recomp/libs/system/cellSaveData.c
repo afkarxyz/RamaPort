@@ -1055,6 +1055,21 @@ static s32 savedata_execute(const char* dirName, int is_save,
  * API implementations
  * -----------------------------------------------------------------------*/
 
+/* Interactive XMB SaveData dialogs (ListSave2, ListLoad2, Delete2) stay open
+ * for at least several frames on real PS3 hardware. Some titles (e.g. Cars:
+ * Race-O-Rama) start a 10-frame (~167ms) fade-out on a worker thread right
+ * before calling cellSaveData*, then immediately call fade-in on return; if
+ * the HLE returns in <1ms before the fade-out finishes, the reverse-fade math
+ * leaves the screen stuck black. Dwell 250ms so the fade-out completes first. */
+static void savedata_dialog_dwell(void)
+{
+#ifdef _WIN32
+    Sleep(250);
+#else
+    usleep(250000);
+#endif
+}
+
 s32 cellSaveDataListSave2(u32 version, CellSaveDataSetList* setList,
                            CellSaveDataSetBuf* setBuf,
                            CellSaveDataListCallback funcList,
@@ -1102,12 +1117,14 @@ s32 cellSaveDataListSave2(u32 version, CellSaveDataSetList* setList,
     (void)listSet;
 
     if (cbResult.result < 0) {
+        savedata_dialog_dwell();
         free(dirList);
         return CELL_SAVEDATA_ERROR_CBRESULT;
     }
     if (!selectedDir[0] && dirCount > 0)
         strncpy(selectedDir, dirList[0].dirName, sizeof selectedDir - 1);
     if (!selectedDir[0]) {
+        savedata_dialog_dwell();
         free(dirList);
         return CELL_SAVEDATA_ERROR_NODATA;
     }
@@ -1118,6 +1135,7 @@ s32 cellSaveDataListSave2(u32 version, CellSaveDataSetList* setList,
     }
 
     s32 result = savedata_execute(selectedDir, 1, setBuf, funcStat, funcFile, userdata);
+    savedata_dialog_dwell();
     free(dirList);
     return result;
 }
@@ -1167,12 +1185,14 @@ s32 cellSaveDataListLoad2(u32 version, CellSaveDataSetList* setList,
     (void)listSet;
 
     if (cbResult.result < 0) {
+        savedata_dialog_dwell();
         free(dirList);
         return CELL_SAVEDATA_ERROR_CBRESULT;
     }
     if (!selectedDir[0] && dirCount > 0)
         strncpy(selectedDir, dirList[0].dirName, sizeof selectedDir - 1);
     if (!selectedDir[0]) {
+        savedata_dialog_dwell();
         free(dirList);
         return CELL_SAVEDATA_ERROR_NODATA;
     }
@@ -1185,6 +1205,7 @@ s32 cellSaveDataListLoad2(u32 version, CellSaveDataSetList* setList,
     s32 result = savedata_execute(selectedDir, 0, setBuf, funcStat, funcFile, userdata);
     printf("[cellSaveData] ListLoad2('%s') -> 0x%08X\n", selectedDir, (unsigned)result);
     fflush(stdout);
+    savedata_dialog_dwell();
     free(dirList);
     return result;
 }
@@ -1388,6 +1409,7 @@ s32 cellSaveDataDelete2(u32 container)
 {
     printf("[cellSaveData] Delete2(container=%u) -> CELL_OK\n", container);
     fflush(stdout);
+    savedata_dialog_dwell();
 
     /* Without a directory name we can't delete anything meaningful.
        This variant typically shows a UI for deletion - just succeed. */

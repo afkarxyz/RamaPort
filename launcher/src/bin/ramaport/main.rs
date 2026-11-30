@@ -26,11 +26,24 @@ use crate::astryx::TableState;
 use crate::trophies::Trophy;
 
 const SIZES: &[(&str, &str)] = &[
-    ("1280x720", "1280 × 720"),
-    ("1600x900", "1600 × 900"),
-    ("1920x1080", "1920 × 1080"),
-    ("2560x1440", "2560 × 1440"),
-    ("3840x2160", "3840 × 2160"),
+    ("1280x720", "1280 × 720 (720p)"),
+    ("1600x900", "1600 × 900 (900p)"),
+    ("1920x1080", "1920 × 1080 (1080p)"),
+    ("2560x1080", "2560 × 1080 (21:9)"),
+    ("2560x1440", "2560 × 1440 (1440p)"),
+    ("3440x1440", "3440 × 1440 (21:9)"),
+    ("3840x1600", "3840 × 1600 (21:9)"),
+    ("3840x2160", "3840 × 2160 (4K)"),
+    ("5120x1440", "5120 × 1440 (32:9)"),
+];
+
+const FOV_SCALES: &[(&str, &str)] = &[
+    ("0.80", "80%"),
+    ("0.90", "90%"),
+    ("1.00", "100% (Default)"),
+    ("1.10", "110%"),
+    ("1.20", "120%"),
+    ("1.30", "130%"),
 ];
 
 const MODES: &[&str] = &["Windowed", "Borderless", "Fullscreen"];
@@ -96,6 +109,9 @@ struct Settings {
     shadows: bool,
     mipmaps: bool,
     perf_hud: bool,
+    fov: String,
+    vibration: u32,
+    volume: u32,
     language: String,
     kbm_input: bool,
     merge_port0: bool,
@@ -116,6 +132,9 @@ impl Default for Settings {
             shadows: true,
             mipmaps: true,
             perf_hud: true,
+            fov: "1.00".to_owned(),
+            vibration: 100,
+            volume: 100,
             language: "English".to_owned(),
             kbm_input: false,
             merge_port0: true,
@@ -145,6 +164,17 @@ impl Settings {
                         "shadows" => s.shadows = as_bool(v),
                         "mipmaps" => s.mipmaps = as_bool(v),
                         "perf_hud" => s.perf_hud = as_bool(v),
+                        "fov" => s.fov = v.to_owned(),
+                        "vibration" => {
+                            if let Ok(n) = v.parse::<u32>() {
+                                s.vibration = n.min(100);
+                            }
+                        }
+                        "volume" => {
+                            if let Ok(n) = v.parse::<u32>() {
+                                s.volume = n.min(200);
+                            }
+                        }
                         "language" => s.language = v.to_owned(),
                         "kbm_input" => s.kbm_input = as_bool(v),
                         "merge_port0" => s.merge_port0 = as_bool(v),
@@ -164,7 +194,7 @@ impl Settings {
         }
         let b = |v: bool| if v { 1 } else { 0 };
         let body = format!(
-            "game_dir={}\nsize={}\nmode={}\nrate={}\nvsync={}\nrender_scale={}\naniso={}\nshadows={}\nmipmaps={}\nperf_hud={}\nlanguage={}\nkbm_input={}\nmerge_port0={}\nslideshow_secs={}\nsave_slot={}\n",
+            "game_dir={}\nsize={}\nmode={}\nrate={}\nvsync={}\nrender_scale={}\naniso={}\nshadows={}\nmipmaps={}\nperf_hud={}\nfov={}\nvibration={}\nvolume={}\nlanguage={}\nkbm_input={}\nmerge_port0={}\nslideshow_secs={}\nsave_slot={}\n",
             self.game_dir,
             self.size,
             self.mode,
@@ -175,6 +205,9 @@ impl Settings {
             b(self.shadows),
             b(self.mipmaps),
             b(self.perf_hud),
+            self.fov,
+            self.vibration,
+            self.volume,
             self.language,
             b(self.kbm_input),
             b(self.merge_port0),
@@ -790,6 +823,9 @@ impl App {
             .env("RAMAPORT_FPS", fps)
             .env("RAMAPORT_VSYNC", if self.settings.vsync { "1" } else { "0" })
             .env("RAMAPORT_HUD", if self.settings.perf_hud { "1" } else { "0" })
+            .env("RAMAPORT_FOV", &self.settings.fov)
+            .env("RAMAPORT_VIBRATION", self.settings.vibration.to_string())
+            .env("RAMAPORT_VOLUME", self.settings.volume.to_string())
             .env("TEX_ANISO", &self.settings.aniso)
             .env("SHADOWS", if self.settings.shadows { "1" } else { "0" })
             .env("TEX_MIPS", if self.settings.mipmaps { "1" } else { "0" })

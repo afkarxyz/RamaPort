@@ -2214,10 +2214,21 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
         return CELL_PAD_ERROR_INVALID_PARAMETER;
 
     param = GUEST_PTR(param, CellPadActParam*);
+    static float s_vib_scale = -1.0f;
+    if (s_vib_scale < 0.0f) {
+        const char* ve = getenv("RAMAPORT_VIBRATION");
+        int pct = ve ? atoi(ve) : 100;
+        if (pct < 0) pct = 0;
+        if (pct > 100) pct = 100;
+        s_vib_scale = (float)pct / 100.0f;
+    }
+    if (s_vib_scale <= 0.0f) return CELL_OK;
+    u8 sm_motor = (u8)((float)param->motor[CELL_PAD_ACTUATOR_PARAM_SMALL] * s_vib_scale + 0.5f);
+    u8 lg_motor = (u8)((float)param->motor[CELL_PAD_ACTUATOR_PARAM_LARGE] * s_vib_scale + 0.5f);
 #if defined(PS3RECOMP_SDL3) && PAD_BACKEND_XINPUT
     if (!pad_rumble_enabled()) return CELL_OK;   /* PAD_RUMBLE=0 */
     if (port_no < PAD_MAX_HOST_PORTS && s_sdl_slot[port_no] >= 0) {   /* a PlayStation / Steam controller */
-        pad_sdl3_rumble(s_sdl_slot[port_no], param->motor[CELL_PAD_ACTUATOR_PARAM_SMALL], param->motor[CELL_PAD_ACTUATOR_PARAM_LARGE]);
+        pad_sdl3_rumble(s_sdl_slot[port_no], sm_motor, lg_motor);
         return CELL_OK;
     }
 #endif
@@ -2226,8 +2237,8 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
     /* Map to XInput vibration */
     if (port_no < PAD_MAX_HOST_PORTS && s_host_state[port_no].connected) {
         XINPUT_VIBRATION vib;
-        vib.wLeftMotorSpeed  = (WORD)(param->motor[CELL_PAD_ACTUATOR_PARAM_LARGE] * 257);
-        vib.wRightMotorSpeed = (WORD)(param->motor[CELL_PAD_ACTUATOR_PARAM_SMALL] * 257);
+        vib.wLeftMotorSpeed  = (WORD)(lg_motor * 257);
+        vib.wRightMotorSpeed = (WORD)(sm_motor * 257);
         XInputSetState((DWORD)port_no, &vib);
     }
 #endif
@@ -2236,8 +2247,8 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
     if (port_no < PAD_MAX_HOST_PORTS && s_sdl_controllers[port_no]) {
         SDL_GameControllerRumble(
             s_sdl_controllers[port_no],
-            (Uint16)(param->motor[CELL_PAD_ACTUATOR_PARAM_LARGE] * 257),
-            (Uint16)(param->motor[CELL_PAD_ACTUATOR_PARAM_SMALL] * 257),
+            (Uint16)(lg_motor * 257),
+            (Uint16)(sm_motor * 257),
             100 /* duration ms */
         );
     }

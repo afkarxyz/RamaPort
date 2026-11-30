@@ -10,8 +10,8 @@ use crate::kit::{self as ui, Placement};
 
 use crate::icons;
 use crate::{
-    ANISO_MODES, App, LANGUAGES, MODES, Page, RATES, RENDER_SCALES, SIZES, SLIDESHOW_INTERVALS,
-    SaveSlot, Settings, SettingsTab, ToastNotice,
+    ANISO_MODES, App, FOV_SCALES, LANGUAGES, MODES, Page, RATES, RENDER_SCALES, SIZES,
+    SLIDESHOW_INTERVALS, SaveSlot, Settings, SettingsTab, ToastNotice,
 };
 
 const ICON: &[u8] = include_bytes!("../../../assets/ramaport-launcher.png");
@@ -520,9 +520,9 @@ struct Preset {
 }
 
 const PRESETS: [(&str, Preset); 4] = [
-    ("preset-performance", Preset { name: "Performance (720p)", size: "1280x720", scale: "1", aniso: "4", shadows: false }),
+    ("preset-handheld", Preset { name: "Handheld (720p)", size: "1280x720", scale: "1", aniso: "4", shadows: false }),
     ("preset-balanced", Preset { name: "Balanced (1080p)", size: "1920x1080", scale: "1.5", aniso: "8", shadows: true }),
-    ("preset-high", Preset { name: "High (1440p)", size: "2560x1440", scale: "2", aniso: "16", shadows: true }),
+    ("preset-high-refresh", Preset { name: "High Refresh (1440p)", size: "2560x1440", scale: "2", aniso: "16", shadows: true }),
     ("preset-ultra", Preset { name: "Ultra (4K)", size: "3840x2160", scale: "3", aniso: "16", shadows: true }),
 ];
 
@@ -568,7 +568,7 @@ fn settings(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
     let owned = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<String>>();
 
     let group_tabs = [SettingsTab::Graphics, SettingsTab::Gameplay, SettingsTab::System];
-    let tab_items = vec![Tab::new("Display & Graphics"), Tab::new("Gameplay & Input"), Tab::new("Source & System")];
+    let tab_items = vec![Tab::new("Display & Graphics"), Tab::new("Gameplay & Audio"), Tab::new("Source & System")];
     let current_tab = group_tabs.iter().position(|tab| *tab == app.settings_tab).unwrap_or(0);
     let tab_bar = astryx::tabs(kit, "settings-group-tabs", "Settings groups", tab_items, current_tab, move |app: &mut App, i| {
         app.settings_tab = group_tabs[i];
@@ -577,7 +577,7 @@ fn settings(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
 
     let content = match app.settings_tab {
         SettingsTab::Graphics => {
-            let mode = selection("display-mode", "Display Mode", &cfg.mode, owned(MODES), 172.0, Placement::BottomEnd, app, kit, overlays, |s, v| {
+            let mode = selection("display-mode", "Display Mode", &cfg.mode, owned(MODES), 188.0, Placement::BottomEnd, app, kit, overlays, |s, v| {
                 s.mode = v.to_owned()
             });
             let size = selection(
@@ -585,7 +585,7 @@ fn settings(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
                 "Render Resolution",
                 label_of(SIZES, &cfg.size, &cfg.size),
                 labels(SIZES),
-                172.0,
+                188.0,
                 Placement::BottomEnd,
                 app,
                 kit,
@@ -596,7 +596,7 @@ fn settings(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
                     }
                 },
             );
-            let rate = selection("frame-limit", "Frame Rate Limit", &cfg.rate, owned(RATES), 172.0, Placement::BottomEnd, app, kit, overlays, |s, v| {
+            let rate = selection("frame-limit", "Frame Rate Limit", &cfg.rate, owned(RATES), 188.0, Placement::BottomEnd, app, kit, overlays, |s, v| {
                 s.rate = v.to_owned()
             });
             let scale = selection(
@@ -667,11 +667,6 @@ fn settings(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
                     kit,
                     "Texture Mipmaps",
                     toggle_switch(kit, "mipmaps", "Texture Mipmaps", cfg.mipmaps, active, |s| s.mipmaps = !s.mipmaps),
-                ))
-                .child(setting_row(
-                    kit,
-                    "Performance HUD (F1)",
-                    toggle_switch(kit, "perf-hud", "Performance HUD (F1)", cfg.perf_hud, active, |s| s.perf_hud = !s.perf_hud),
                 ));
             col()
                 .key("settings-graphics-content")
@@ -689,6 +684,22 @@ fn settings(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
                 )
         }
         SettingsTab::Gameplay => {
+            let fov = selection(
+                "fov-scale",
+                "Camera FOV",
+                label_of(FOV_SCALES, &cfg.fov, "100% (Default)"),
+                labels(FOV_SCALES),
+                172.0,
+                Placement::BottomEnd,
+                app,
+                kit,
+                overlays,
+                |s, v| {
+                    if let Some(k) = key_of(FOV_SCALES, v) {
+                        s.fov = k;
+                    }
+                },
+            );
             let language = selection("language", "Language", &cfg.language, owned(LANGUAGES), 172.0, Placement::BottomEnd, app, kit, overlays, |s, v| {
                 s.language = v.to_owned()
             });
@@ -708,18 +719,60 @@ fn settings(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
                     }
                 },
             );
+            let vib_labels: Vec<String> = (0..=100).step_by(10).map(|v| format!("{v}%")).collect();
+            let vibration = selection(
+                "vibration",
+                "Controller Vibration",
+                &format!("{}%", cfg.vibration),
+                vib_labels,
+                112.0,
+                Placement::BottomEnd,
+                app,
+                kit,
+                overlays,
+                |s, v| {
+                    if let Ok(n) = v.trim_end_matches('%').parse::<u32>() {
+                        s.vibration = n.min(100);
+                    }
+                },
+            );
+            let vol_labels: Vec<String> = (0..=200).step_by(5).map(|v| format!("{v}%")).collect();
+            let volume = selection(
+                "volume",
+                "Master Volume",
+                &format!("{}%", cfg.volume),
+                vol_labels,
+                112.0,
+                Placement::BottomEnd,
+                app,
+                kit,
+                overlays,
+                |s, v| {
+                    if let Ok(n) = v.trim_end_matches('%').parse::<u32>() {
+                        s.volume = n.min(200);
+                    }
+                },
+            );
             let left = col()
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(6.0)
-                .child(section_header(kit, "Game & Launcher"))
+                .child(section_header(kit, "Camera & HUD"))
+                .child(setting_row(kit, "Camera FOV", fov))
+                .child(setting_row(
+                    kit,
+                    "Show Frame Rate (F1)",
+                    toggle_switch(kit, "show-fps", "Show Frame Rate (F1)", cfg.perf_hud, active, |s| s.perf_hud = !s.perf_hud),
+                ))
                 .child(setting_row(kit, "Language", language))
                 .child(setting_row(kit, "Backdrop Slideshow", slideshow));
             let right = col()
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(6.0)
-                .child(section_header(kit, "Controllers & Input"))
+                .child(section_header(kit, "Controller & Audio"))
+                .child(setting_row(kit, "Controller Vibration", vibration))
+                .child(setting_row(kit, "Master Volume", volume))
                 .child(setting_row(
                     kit,
                     "Keyboard & Mouse Input",

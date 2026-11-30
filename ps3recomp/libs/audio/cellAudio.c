@@ -965,7 +965,21 @@ static void audio_mix_one_block(void)
 
     mutex_unlock(&s_audio_mutex);
 
-    /* Clip to [-1.0, 1.0] */
+    /* Master Volume (RAMAPORT_VOLUME=0..200, default 100) + clip to [-1.0, 1.0] */
+    {
+        static float s_vol = -1.0f;
+        if (s_vol < 0.0f) {
+            const char* ve = getenv("RAMAPORT_VOLUME");
+            int pct = ve ? atoi(ve) : 100;
+            if (pct < 0) pct = 0;
+            if (pct > 200) pct = 200;
+            s_vol = (float)pct / 100.0f;
+        }
+        if (s_vol != 1.0f) {
+            for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++)
+                s_mix_buffer[i] *= s_vol;
+        }
+    }
     for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) {
         if (s_mix_buffer[i] > 1.0f) s_mix_buffer[i] = 1.0f;
         if (s_mix_buffer[i] < -1.0f) s_mix_buffer[i] = -1.0f;

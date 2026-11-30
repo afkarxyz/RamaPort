@@ -604,6 +604,7 @@ static D3D12State s_d3d;
  * half-res buffers, lookup tables) keep their guest size. Hooked into particle_size(), which every
  * attachment allocation and the per-draw viewport already go through. */
 static float s_res_scale = 1.0f;
+static float s_aspect_scale = 1.0f;   /* Hor+ Ultrawide factor: (16/9) / target_aspect */
 static u32   s_bbw = 0, s_bbh = 0;
 /* DLSS upscaling renders below the output size: RBW x RBH = the internal render size (s_bbw: render targets, depth,
  * the display buffer), BBW x BBH = the swap chain / window / overlay size (s_outw while upscaling, else the same). */
@@ -615,7 +616,9 @@ static float s_out_scale = 1.0f;
 #define BBH (s_outh ? s_outh : RBH)
 static void res_scale_dims(u32* w, u32* h)
 {
-    if (s_res_scale > 1.0f && s_bbw && *w == s_d3d.width && *h == s_d3d.height) { *w = s_bbw; *h = s_bbh; }
+    if ((s_res_scale > 1.0f || s_aspect_scale < 0.999f) && s_bbw && *w == s_d3d.width && *h == s_d3d.height) {
+        *w = s_bbw; *h = s_bbh;
+    }
 }
 #include "rsx_particle_resolution.h"
 static void particle_size(u32* w, u32* h)
@@ -7326,7 +7329,7 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
         }
         {   /* v154 rsx_wscale (b1[70]): fragment WPOS -> guest pixels on a RES_SCALE target */
             float wx = 1.0f, wy = 1.0f;
-            if (dr && s_res_scale > 1.0f) {
+            if (dr && (s_res_scale > 1.0f || s_aspect_scale < 0.999f)) {
                 u32 gw0 = dr->rt_off ? dr->rt_w : s_d3d.width, gh0 = dr->rt_off ? dr->rt_h : s_d3d.height;
                 if (!gw0 || !gh0) { gw0 = s_d3d.width; gh0 = s_d3d.height; }
                 u32 pw = gw0, ph = gh0; particle_size(&pw, &ph);
@@ -7623,6 +7626,23 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                if (lock < 0) { const char* le = getenv("DBG_LOCK"); lock = le ? atoi(le) : 0; }
                if (lock && s_lock_valid) { ux = s_lock_x; uy = s_lock_y; }
                vpx[0] = k; vpx[1] = k; vpx[4] = -ux * k; vpx[5] = -uy * k; } }
+    /* Ultrawide Hor+ aspect correction & Camera FOV (RAMAPORT_FOV, 0.80..1.30):
+     * Applied to 3D perspective draws (depth test enabled) so fullscreen post-process
+     * quads and 2D overlays keep covering the full viewport cleanly. */
+    {
+        static float s_fov = -1.0f;
+        if (s_fov < 0.0f) {
+            const char* fe = getenv("RAMAPORT_FOV");
+            float v = fe ? (float)atof(fe) : 1.0f;
+            if (!(v >= 0.70f && v <= 1.50f)) v = 1.0f;
+            s_fov = v;
+        }
+        if (st && st->depth_test_enable && (s_aspect_scale < 0.999f || fabsf(s_fov - 1.0f) > 0.001f)) {
+            float inv_fov = 1.0f / s_fov;
+            vpx[0] *= s_aspect_scale * inv_fov;
+            vpx[1] *= inv_fov;
+        }
+    }
 
 #ifdef PS3RECOMP_DLSS
     if (dr && dlss_hooks_on()) {   /* DLAA: camera tracking / probe see the unjittered epilogue, then the scene draws get the jitter */
@@ -15086,6 +15106,16 @@ static u32 phase_fix_prepare(u32 first, const char* path)
     const u32 pn = pib ? pv->index_count : pv->vertex_count;
     const u32 c = pn % 3u;
     if (!c || first < c || pn <= c) return 0;
+    /* Adjacent draws can use consecutive index ranges in different BEGINs.
+     * Joining their trailing vertices creates triangles across unrelated meshes. */
+    const rsx_state* st = s_d3d.current_rsx_state;
+    if (!st || pv->begin_epoch != st->begin_epoch || pv->fp_addr != st->shader_program) {
+        static unsigned rejected;
+        if (rejected++ < 4 && getenv("PHASE_TRACE"))
+            fprintf(stderr, "[PHASE] preserved separate triangle streams (%u -> %u)\n",
+                    pv->begin_epoch, st ? st->begin_epoch : 0);
+        return 0;
+    }
     if (pib) pv->index_count -= c; else pv->vertex_count -= c;
     s_d3d.merge_prev_draw = 0;
     s_ph_fixes++;
@@ -16041,9 +16071,27 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
         if (!(sc >= 1.0f)) sc = 1.0f;
         if (sc > 3.0f) sc = 3.0f;
         s_res_scale = sc;
+        s_aspect_scale = 1.0f;
         s_bbw = ((u32)((float)width * sc + 0.5f) + 1u) & ~1u;
         s_bbh = ((u32)((float)height * sc + 0.5f) + 1u) & ~1u;
         if (sc <= 1.0f) { s_bbw = width; s_bbh = height; }
+        {   /* Ultrawide (21:9 / 32:9) Hor+ backbuffer expansion */
+            const char* rwe = getenv("RAMAPORT_WIDTH");
+            const char* rhe = getenv("RAMAPORT_HEIGHT");
+            if (rwe && rhe) {
+                u32 rw = (u32)atoi(rwe), rh = (u32)atoi(rhe);
+                if (rw >= 640 && rh >= 480) {
+                    float target_aspect = (float)rw / (float)rh;
+                    float guest_aspect = (float)width / (float)height;
+                    if (target_aspect > guest_aspect + 0.05f) {
+                        s_bbw = ((u32)((float)s_bbh * target_aspect + 0.5f) + 1u) & ~1u;
+                        s_aspect_scale = guest_aspect / target_aspect;
+                        fprintf(stderr, "[ULTRAWIDE] %ux%u (aspect %.3f, Hor+ x-scale %.4f)%c",
+                                s_bbw, s_bbh, target_aspect, s_aspect_scale, 10);
+                    }
+                }
+            }
+        }
         fprintf(stderr, "[RES] v154 internal resolution %ux%u (RES_SCALE %.2f, guest %ux%u)%c", s_bbw, s_bbh, sc, width, height, 10);
 #ifdef PS3RECOMP_DLSS
         {   /* DLSS upscaling (DLSS_MODE quality / balanced / performance): the game renders at the mode's share of that
@@ -16086,6 +16134,12 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
                  title ? title : "ps3recomp");
     }
     s_d3d.hwnd = create_window(BBW, BBH, title);   /* v154: window at the internal resolution (clamped to the screen) */
+    {   /* Honor launcher Display Mode on startup (Borderless / Fullscreen) */
+        const char* dm = getenv("RAMAPORT_MODE");
+        if (s_d3d.hwnd && dm && (!_stricmp(dm, "Borderless") || !_stricmp(dm, "Fullscreen"))) {
+            PostMessageA(s_d3d.hwnd, WM_KEYDOWN, VK_F11, 0);
+        }
+    }
     {   /* v153: raw mouse input for mouse-look (PAD_RAWINPUT=0 = cursor deltas as before) */
         const char* e = getenv("PAD_RAWINPUT");
         if (s_d3d.hwnd && !(e && e[0] == '0')) {

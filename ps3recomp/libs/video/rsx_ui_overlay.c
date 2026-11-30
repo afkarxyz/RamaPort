@@ -1119,10 +1119,15 @@ static void fps_build(void)
     if (!g_uiov_show_fps) return;
     const char* tier = "Native";
     char tier_buf[32];
-    if (s_hud_bbh >= 2160)      tier = "4K";
-    else if (s_hud_bbh >= 1440) tier = "1440p";
-    else if (s_hud_bbh >= 1080) tier = "1080p";
-    else if (s_hud_bbh >= 900)  tier = "900p";
+    int uw = (s_hud_bbw > 0 && s_hud_bbh > 0 && s_hud_bbw * 9 > s_hud_bbh * 17);
+    if (uw) {
+        const char* ratio = (s_hud_bbw * 9 > s_hud_bbh * 27) ? "32:9" : "21:9";
+        snprintf(tier_buf, sizeof tier_buf, "%s %up", ratio, s_hud_bbh);
+        tier = tier_buf;
+    } else if (s_hud_bbh >= 2160) tier = "4K";
+    else if (s_hud_bbh >= 1440)   tier = "1440p";
+    else if (s_hud_bbh >= 1080)   tier = "1080p";
+    else if (s_hud_bbh >= 900)    tier = "900p";
     else if (s_hud_bbh > 0 && s_hud_bbh != 720) {
         snprintf(tier_buf, sizeof tier_buf, "%up", s_hud_bbh);
         tier = tier_buf;

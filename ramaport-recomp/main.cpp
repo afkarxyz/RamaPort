@@ -200,7 +200,9 @@ static DWORD WINAPI frame_clock(LPVOID)
     fprintf(stderr, "[rsx] %s backend init %s\n", RSX_BACKEND_NAME,
             rsx_ok ? "OK -- window open" : "FAILED");
 
-    unsigned  last_flip = 0;
+    const char* fragments = getenv("GCM_FIFO_FRAGMENTS");
+    const bool pending_for_every_flip = fragments && *fragments == '1';
+    unsigned last_flip = 0;
     ULONGLONG start_tick = GetTickCount64();
 #ifdef _WIN32
     LARGE_INTEGER qpc_freq, qpc_now;
@@ -312,7 +314,7 @@ static DWORD WINAPI frame_clock(LPVOID)
 
                 int fp = cellGcm_take_flip_pending();
                 unsigned fc = cellGcm_flip_request_count();
-                if (fp || fc != last_flip) {
+                if (fp || (!pending_for_every_flip && fc != last_flip)) {
                     g_fifo_where = 3;
                     present_guest_frame();
                     last_flip = fc;
@@ -324,9 +326,8 @@ static DWORD WINAPI frame_clock(LPVOID)
             }
             g_fifo_where = 4;
             if (rsx_backend_pump() != 0) {
-                rsx_ok = 0;              /* window closed */
-                g_fifo_where = 0;
-                continue;
+                /* The guest and audio mixer run independently of this frame clock. */
+                exit(EXIT_SUCCESS);
             }
             g_fifo_where = 0;
         }
@@ -433,6 +434,16 @@ static void harness_guest_caller(uint32_t opd, uint64_t a0, uint64_t a1,
     ppu_guest_call(opd, a0, a1, a2, a3, a4, a5, a6, a7);
 }
 
+#ifdef _WIN32
+static DWORD WINAPI watch_launcher_pipe(LPVOID pipe)
+{
+    char buffer[16];
+    DWORD bytes_read;
+    while (ReadFile(pipe, buffer, sizeof(buffer), &bytes_read, NULL) && bytes_read) {}
+    exit(EXIT_SUCCESS);
+}
+#endif
+
 int main(int argc, char** argv)
 {
     if (argc < 2) {
@@ -442,6 +453,18 @@ int main(int argc, char** argv)
 
 #ifdef _WIN32
 #pragma comment(lib, "winmm.lib")
+    const char* watch_launcher = getenv("RAMAPORT_LAUNCHER_PIPE");
+    if (watch_launcher && strcmp(watch_launcher, "1") == 0) {
+        HANDLE pipe = GetStdHandle(STD_INPUT_HANDLE);
+        if (GetFileType(pipe) == FILE_TYPE_PIPE) {
+            HANDLE watcher = CreateThread(NULL, 0, watch_launcher_pipe, pipe, 0, NULL);
+            if (!watcher) {
+                fprintf(stderr, "[ramaport] cannot monitor launcher pipe (%lu)\n", GetLastError());
+                return EXIT_FAILURE;
+            }
+            CloseHandle(watcher);
+        }
+    }
     /* 1 ms timer resolution. The default granularity is about 15.6 ms, which
      * inflates every shorter wait the title makes and throttles the whole
      * thing. POSIX timers are already fine-grained. */
@@ -453,6 +476,13 @@ int main(int argc, char** argv)
      * end after ~20s of 3D rendering and stalls on a NULL callback. */
     if (!getenv("GCM_DEFAULT_CTX_REPOINT"))
         _putenv("GCM_DEFAULT_CTX_REPOINT=1");
+    /* Full-resolution GPU readback is a diagnostic, including on the 60 Hz path. */
+    if (!getenv("BLACK_PROBE"))
+        _putenv("BLACK_PROBE=0");
+    if (!getenv("GCM_PREPARE_FIFO"))
+        _putenv("GCM_PREPARE_FIFO=1");
+    if (!getenv("RSX_ACCUM_FRAME"))
+        _putenv("RSX_ACCUM_FRAME=1");
     if (!getenv("GCM_FIFO_FRAGMENTS"))
         _putenv("GCM_FIFO_FRAGMENTS=1");
     /* The game supplies its own camera constants, including negative c0.x. */
@@ -495,11 +525,16 @@ int main(int argc, char** argv)
         if (!getenv("PRESENT_TEARING"))
             _putenv((*vs == '0') ? "PRESENT_TEARING=1" : "PRESENT_TEARING=0");
     }
-    if (const char* rw = getenv("RAMAPORT_WIDTH"); rw && !getenv("RES_SCALE")) {
-        int w = atoi(rw);
-        if (w >= 3840)      _putenv("RES_SCALE=3.0");
-        else if (w >= 2560) _putenv("RES_SCALE=2.0");
-        else if (w >= 1920) _putenv("RES_SCALE=1.5");
+    if (!getenv("RES_SCALE")) {
+        const char* rh = getenv("RAMAPORT_HEIGHT");
+        const char* rw = getenv("RAMAPORT_WIDTH");
+        int h = rh ? atoi(rh) : 0;
+        if (h <= 0 && rw) h = (atoi(rw) * 9) / 16;
+        if (h >= 2160)      _putenv("RES_SCALE=3.0");
+        else if (h >= 1600) _putenv("RES_SCALE=2.2222");
+        else if (h >= 1440) _putenv("RES_SCALE=2.0");
+        else if (h >= 1080) _putenv("RES_SCALE=1.5");
+        else if (h >= 900)  _putenv("RES_SCALE=1.25");
     }
 #endif
 

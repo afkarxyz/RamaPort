@@ -381,7 +381,7 @@ fn garage(app: &App, kit: &Kit) -> El {
                 .w_full()
                 .h_full()
                 .pixels_fit(cover.pixels(), SurfaceFit::Fill)
-                .surface_anchor(Align::Center, Align::End)
+                .surface_anchor(Align::Center, Align::Start)
                 .transition(Transition::opacity())
                 .motion(Spring::new(0.65, 0.0)),
         );

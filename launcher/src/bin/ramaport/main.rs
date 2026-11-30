@@ -305,6 +305,7 @@ impl App {
         cmd.arg(&eboot_elf)
             .env("PS3_VFS_ROOT", &vfs_root)
             .env("PS3_VERBOSE", "0")
+            .env("GCM_DEFAULT_CTX_REPOINT", "1")
             .env("RAMAPORT_WIDTH", w)
             .env("RAMAPORT_HEIGHT", h)
             .env("RAMAPORT_MODE", &self.settings.mode)

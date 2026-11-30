@@ -3,6 +3,7 @@
 [![Stars](https://img.shields.io/github/stars/afkarxyz/RamaPort?color=ffcb47&labelColor=black&logo=github&label=Stars)](https://github.com/afkarxyz/RamaPort/stargazers)
 [![Downloads](https://img.shields.io/github/downloads/afkarxyz/RamaPort/total?color=22c55e&labelColor=black&logo=github&label=Downloads)](https://github.com/afkarxyz/RamaPort/releases)
 [![Release](https://img.shields.io/github/v/release/afkarxyz/RamaPort?color=8b5cf6&labelColor=black&logo=github&label=Release)](https://github.com/afkarxyz/RamaPort/releases/latest)
+![Renderer: Direct3D 12](https://img.shields.io/badge/Renderer-Direct3D%2012-0078d4?labelColor=black)
 
 An unofficial native Windows x64 port of *Cars: Race-O-Rama* (PS3).
 

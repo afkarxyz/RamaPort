@@ -5,8 +5,10 @@ mod backdrops;
 mod icons;
 mod iso;
 mod kit;
+mod trophies;
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -20,8 +22,9 @@ use rune::{
     SurfaceFit, TextEdit, Transition, WindowHandle, WindowOptions, col, el, row, text,
 };
 
-use crate::astryx::{Kit, Tab, WindowButtons};
+use crate::astryx::{Cell, Kit, Tab, Table, TableColumn, TableState, TableStyle, WindowButtons};
 use crate::kit::{self as ui, Placement};
+use crate::trophies::Trophy;
 
 const SIZES: &[(&str, &str)] = &[
     ("1280x720", "1280 × 720 (720p)"),
@@ -60,6 +63,17 @@ const SLIDESHOW_INTERVALS: &[(&str, &str)] = &[
 enum Page {
     Garage,
     Settings,
+    Controls,
+    Saves,
+    Trophies,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SaveSlot {
+    id: String,
+    label: String,
+    detail: String,
+    root: PathBuf,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -85,6 +99,7 @@ struct Settings {
     kbm_input: bool,
     merge_port0: bool,
     slideshow_secs: String,
+    save_slot: String,
 }
 
 impl Default for Settings {
@@ -104,6 +119,7 @@ impl Default for Settings {
             kbm_input: false,
             merge_port0: true,
             slideshow_secs: "4".to_owned(),
+            save_slot: "default".to_owned(),
         }
     }
 }
@@ -132,6 +148,7 @@ impl Settings {
                         "kbm_input" => s.kbm_input = as_bool(v),
                         "merge_port0" => s.merge_port0 = as_bool(v),
                         "slideshow_secs" => s.slideshow_secs = v.to_owned(),
+                        "save_slot" => s.save_slot = v.to_owned(),
                         _ => {}
                     }
                 }
@@ -146,7 +163,7 @@ impl Settings {
         }
         let b = |v: bool| if v { 1 } else { 0 };
         let body = format!(
-            "game_dir={}\nsize={}\nmode={}\nrate={}\nvsync={}\nrender_scale={}\naniso={}\nshadows={}\nmipmaps={}\nperf_hud={}\nlanguage={}\nkbm_input={}\nmerge_port0={}\nslideshow_secs={}\n",
+            "game_dir={}\nsize={}\nmode={}\nrate={}\nvsync={}\nrender_scale={}\naniso={}\nshadows={}\nmipmaps={}\nperf_hud={}\nlanguage={}\nkbm_input={}\nmerge_port0={}\nslideshow_secs={}\nsave_slot={}\n",
             self.game_dir,
             self.size,
             self.mode,
@@ -161,6 +178,7 @@ impl Settings {
             b(self.kbm_input),
             b(self.merge_port0),
             self.slideshow_secs,
+            self.save_slot,
         );
         fs::write(path, body)
     }
@@ -183,6 +201,12 @@ struct App {
     settings_path: PathBuf,
     source_edit: TextEdit,
     open_select: Option<String>,
+    slots: Vec<SaveSlot>,
+    trophies: Option<Result<Vec<Trophy>, String>>,
+    trophies_source: String,
+    unlocked_trophies: HashSet<u32>,
+    trophy_table: TableState,
+    controls_table: TableState,
     status: String,
     error: bool,
     child: Arc<Mutex<Option<Child>>>,
@@ -209,6 +233,14 @@ impl App {
         }
         let source_edit = TextEdit::new(&settings.game_dir);
         let ready = is_valid_source(Path::new(&settings.game_dir));
+        let page = match smoke_page.as_deref() {
+            Some("settings") => Page::Settings,
+            Some("controls") => Page::Controls,
+            Some("saves") => Page::Saves,
+            Some("trophies") => Page::Trophies,
+            _ => Page::Garage,
+        };
+        let slots = discover_save_slots();
         Self {
             handle,
             window,
@@ -220,12 +252,18 @@ impl App {
             backdrop_seq: 0,
             backdrop_gen: 0,
             backdrop_timer_gen: 0,
-            page: if smoke_page.as_deref() == Some("settings") { Page::Settings } else { Page::Garage },
+            page,
             settings_tab: SettingsTab::Graphics,
             settings,
             settings_path,
             source_edit,
             open_select: None,
+            slots,
+            trophies: None,
+            trophies_source: String::new(),
+            unlocked_trophies: HashSet::new(),
+            trophy_table: TableState::default(),
+            controls_table: TableState::default(),
             status: if ready {
                 "Ready to Play".to_owned()
             } else {
@@ -244,6 +282,110 @@ impl App {
         self.icon = Some(cache.load(include_bytes!("../../../assets/ramaport-launcher.png").as_slice()));
         self.cache = Some(cache);
         self.reload_artwork();
+        if self.page == Page::Trophies {
+            self.load_trophies();
+        }
+    }
+
+    fn load_trophies(&mut self) {
+        let src = self.settings.game_dir.trim().to_owned();
+        if src == self.trophies_source && matches!(self.trophies, Some(Ok(_))) {
+            return;
+        }
+        self.trophies_source = src.clone();
+        self.trophies = None;
+        if src.is_empty() {
+            self.trophies = Some(Err("Select a Cars: Race-O-Rama ISO or game folder first.".to_owned()));
+            return;
+        }
+        let Some(cache) = self.cache.clone() else {
+            return;
+        };
+        let path = PathBuf::from(&src);
+        let is_iso = is_iso_file(&path);
+        let handle = self.handle.clone();
+        thread::spawn(move || {
+            let res = trophies::load_catalog(&path, is_iso, &cache);
+            handle.update(move |app, _| {
+                if app.trophies_source == src {
+                    app.trophies = Some(res);
+                }
+            });
+        });
+    }
+
+    fn refresh_slots(&mut self) {
+        self.slots = discover_save_slots();
+        if !self.slots.iter().any(|s| s.id == self.settings.save_slot) {
+            self.settings.save_slot = "default".to_owned();
+        }
+    }
+
+    fn import_save_folder(&mut self) {
+        let Some(dir) = rfd::FileDialog::new()
+            .set_title("Select Decrypted PS3 Save Folder (containing 0_DATA.DAT)")
+            .pick_folder()
+        else {
+            return;
+        };
+        let data_file = dir.join("0_DATA.DAT");
+        let hdr_file = dir.join("0_HEADER.DAT");
+        if !data_file.is_file() || !hdr_file.is_file() {
+            self.status = "Folder must contain 0_DATA.DAT and 0_HEADER.DAT".to_owned();
+            self.error = true;
+            return;
+        }
+        if let Ok(hdr) = fs::read(&hdr_file)
+            && hdr.len() == 144
+        {
+            self.status = "Save is PS3 PFD-encrypted (decrypt via RPCS3/Apollo first)".to_owned();
+            self.error = true;
+            return;
+        }
+        let raw_name = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Imported Save")
+            .to_owned();
+        let slot_id = sanitize_slot_id(&raw_name);
+        let dest_root = save_slots_dir().join(&slot_id);
+        let dest_dir = dest_root.join("BLUS30319-0");
+        if let Err(e) = copy_save_dir(&dir, &dest_dir) {
+            self.status = format!("Import failed: {e}");
+            self.error = true;
+            return;
+        }
+        self.refresh_slots();
+        self.settings.save_slot = slot_id;
+        let _ = self.settings.save(&self.settings_path);
+        self.status = format!("Imported save '{raw_name}'");
+        self.error = false;
+    }
+
+    fn export_save_slot(&mut self, slot: &SaveSlot) {
+        let Some(dest) = rfd::FileDialog::new()
+            .set_title(format!("Export '{}' to Folder", slot.label))
+            .pick_folder()
+        else {
+            return;
+        };
+        let src_dir = slot.root.join("BLUS30319-0");
+        if !src_dir.is_dir() {
+            self.status = "Selected slot has no BLUS30319-0 save yet".to_owned();
+            self.error = true;
+            return;
+        }
+        let target = dest.join("BLUS30319-0");
+        match copy_save_dir(&src_dir, &target) {
+            Ok(()) => {
+                self.status = format!("Exported save to {}", target.display());
+                self.error = false;
+            }
+            Err(e) => {
+                self.status = format!("Export failed: {e}");
+                self.error = true;
+            }
+        }
     }
 
     fn reload_artwork(&mut self) {
@@ -497,6 +639,12 @@ impl App {
         if self.settings.render_scale != "auto" {
             cmd.env("RES_SCALE", &self.settings.render_scale);
         }
+        if let Some(slot) = self.slots.iter().find(|s| s.id == self.settings.save_slot)
+            && slot.id != "default"
+        {
+            let _ = fs::create_dir_all(&slot.root);
+            cmd.env("SAVEDATA_ROOT", &slot.root);
+        }
         if let Some(iso) = &iso_path {
             cmd.env("PS3_ISO_PATH", iso);
         }
@@ -742,6 +890,97 @@ fn shadercache_dir() -> Option<PathBuf> {
     find_game_exe()?.parent().map(|d| d.join("shadercache"))
 }
 
+fn save_slots_dir() -> PathBuf {
+    profile_dir().join("save-slots")
+}
+
+fn sanitize_slot_id(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    if out.is_empty() || out.eq_ignore_ascii_case("default") {
+        out = "imported".to_owned();
+    }
+    out
+}
+
+fn read_sfo_summary(save_dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(save_dir.join("PARAM.SFO")).ok()?;
+    let mut sub = String::new();
+    let mut detail = String::new();
+    for line in raw.lines() {
+        if let Some(v) = line.strip_prefix("SUB_TITLE=") {
+            sub = v.trim().to_owned();
+        } else if let Some(v) = line.strip_prefix("DETAIL=") {
+            detail = v.trim().to_owned();
+        }
+    }
+    if !sub.is_empty() && !detail.is_empty() {
+        Some(format!("{sub} · {detail}"))
+    } else if !sub.is_empty() {
+        Some(sub)
+    } else if !detail.is_empty() {
+        Some(detail)
+    } else {
+        None
+    }
+}
+
+fn discover_save_slots() -> Vec<SaveSlot> {
+    let default_root = savedata_dir();
+    let default_detail = read_sfo_summary(&default_root.join("BLUS30319-0"))
+        .unwrap_or_else(|| "Start or continue your own game.".to_owned());
+    let mut slots = vec![SaveSlot {
+        id: "default".to_owned(),
+        label: "Default Save".to_owned(),
+        detail: default_detail,
+        root: default_root,
+    }];
+
+    if let Ok(entries) = fs::read_dir(save_slots_dir()) {
+        let mut extras: Vec<SaveSlot> = entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if !p.is_dir() {
+                    return None;
+                }
+                let id = e.file_name().to_string_lossy().into_owned();
+                let detail = read_sfo_summary(&p.join("BLUS30319-0"))
+                    .unwrap_or_else(|| "Imported save slot.".to_owned());
+                Some(SaveSlot {
+                    label: id.replace('_', " "),
+                    id,
+                    detail,
+                    root: p,
+                })
+            })
+            .collect();
+        extras.sort_by(|a, b| a.label.cmp(&b.label));
+        slots.extend(extras);
+    }
+    slots
+}
+
+fn copy_save_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for name in ["0_DATA.DAT", "0_HEADER.DAT", "ICON0.PNG", "PARAM.SFO"] {
+        let s = src.join(name);
+        if s.is_file() {
+            fs::copy(&s, dst.join(name))?;
+        }
+    }
+    fs::write(dst.join("PARAM.PFD"), "0_HEADER.DAT\n0_DATA.DAT\n")?;
+    if !dst.join("PARAM.SFO").is_file() {
+        fs::write(
+            dst.join("PARAM.SFO"),
+            "TITLE=Cars: Race-O-Rama\nSUB_TITLE=Cars: Race-O-Rama\nDETAIL=IMPORTED SAVE\nATTRIBUTE=0\nLIST_PARAM=USRPROF\n",
+        )?;
+    }
+    Ok(())
+}
+
 fn muted(kit: &Kit, value: impl Into<String>) -> El {
     text(value).font(kit.ty.ui).color(kit.c.text_muted)
 }
@@ -762,6 +1001,9 @@ fn header(app: &App, kit: &Kit) -> El {
     let tabs = [
         ("Garage", "nav-garage", &icons::FLAG, Page::Garage),
         ("Settings", "nav-settings", &icons::SLIDERS, Page::Settings),
+        ("Controls", "nav-controls", &icons::GAMEPAD, Page::Controls),
+        ("Saves", "nav-saves", &icons::SAVE, Page::Saves),
+        ("Trophies", "nav-trophies", &icons::TROPHY, Page::Trophies),
     ];
     let nav = row().key("navigation").gap(4.0).children(tabs.into_iter().map(|(label, key, glyph, page)| {
         let variant = if app.page == page { ui::Variant::Secondary } else { ui::Variant::Ghost };
@@ -776,6 +1018,11 @@ fn header(app: &App, kit: &Kit) -> El {
             press(move |app| {
                 app.page = page;
                 app.open_select = None;
+                match page {
+                    Page::Saves => app.refresh_slots(),
+                    Page::Trophies => app.load_trophies(),
+                    _ => {}
+                }
             }),
         )
     }));
@@ -1293,12 +1540,283 @@ fn footer(app: &App, kit: &Kit) -> El {
     astryx::status_bar(kit, status, vec![play]).key("footer").min_h(64.0)
 }
 
+const CONTROL_ROWS: &[(&str, &str, &str, &str)] = &[
+    ("Accelerate", "W / Up", "R2 / Cross", "RT / A"),
+    ("Brake / Reverse", "S / Down", "L2 / Square", "LT / X"),
+    ("Steer Left / Right", "A / D / Left / Right", "Left Stick / D-Pad", "Left Stick / D-Pad"),
+    ("Boost / Nitro", "Left Shift / Space", "Circle", "B"),
+    ("Powerslide / Drift", "Left Ctrl", "L1", "LB"),
+    ("Jump / Hop", "E", "R1 / Cross", "RB / A"),
+    ("Air Tricks / Tilt", "Arrow Keys", "Right Stick", "Right Stick"),
+    ("Horn / Taunt", "H", "Triangle", "Y"),
+    ("Look Back", "C", "L3 / R3", "LS / RS"),
+    ("Reset Car", "R", "Select", "View / Back"),
+    ("Pause Menu", "Esc / Enter", "Start / Options", "Menu / Start"),
+    ("Toggle Performance HUD", "F1", "F1 (Keyboard)", "F1 (Keyboard)"),
+    ("Toggle Fullscreen", "Alt + Enter", "Alt + Enter", "Alt + Enter"),
+];
+
+fn page_frame(kit: &Kit, key: &'static str, title: &str, subtitle: &str, actions: Vec<El>) -> El {
+    col()
+        .key(key)
+        .grow(1.0)
+        .min_h(0.0)
+        .fill(kit.c.page)
+        .items_stretch()
+        .gap(16.0)
+        .px(astryx::layout::PAGE_INSET)
+        .pt(20.0)
+        .transition(Transition::none())
+        .child(astryx::page_header(kit, title, subtitle, actions))
+}
+
+fn controls(app: &App, kit: &Kit) -> El {
+    let mut style = TableStyle::from_kit(kit);
+    style.row_height = 40.0;
+    let table = Table::new(
+        |app: &App| &app.controls_table,
+        |app: &mut App| &mut app.controls_table,
+        |_| CONTROL_ROWS.len(),
+        |_, i| format!("ctrl-{i}").into(),
+    )
+    .style(style)
+    .column(TableColumn::new("action", "Action").flex(1.2))
+    .column(TableColumn::new("keyboard", "Keyboard").flex(1.0))
+    .column(TableColumn::new("playstation", "PlayStation").flex(1.0))
+    .column(TableColumn::new("xbox", "Xbox").flex(1.0))
+    .cell(|_, i, col_id| {
+        let (act, kb, ps, xb) = CONTROL_ROWS[i];
+        let k = ui::theme();
+        match col_id {
+            "action" => Cell::el(text(act).font(k.ty.ui_medium).color(k.c.text_strong)),
+            "keyboard" => Cell::el(muted(k, kb)),
+            "playstation" => Cell::el(text(ps).font(k.ty.ui).color(k.c.text_base)),
+            _ => Cell::el(text(xb).font(k.ty.ui).color(k.c.text_base)),
+        }
+    })
+    .build(app, kit);
+
+    page_frame(
+        kit,
+        "controls-page",
+        "Controls",
+        "DualSense, DualShock 4, Xbox controller and keyboard mappings.",
+        vec![],
+    )
+    .child(
+        el().w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .pb(16.0)
+            .child(table)
+            .transition(enter_only(
+                Transition::offset(0.0, 8.0).combined(Transition::opacity()),
+            )),
+    )
+}
+
+fn save_row(app: &App, kit: &Kit, slot: &SaveSlot) -> El {
+    let active = app.settings.save_slot == slot.id;
+    let control = if active {
+        astryx::status_badge(kit, &icons::CHECK, "Active", Some(kit.c.success))
+    } else {
+        let id = slot.id.clone();
+        let label = slot.label.clone();
+        ui::button(
+            kit,
+            format!("use-save-{}", slot.id),
+            "Use",
+            Some(&icons::CHECK),
+            ui::Variant::Secondary,
+            ui::Size::Large,
+            app.playing,
+            press(move |app| {
+                app.settings.save_slot = id.clone();
+                let _ = app.settings.save(&app.settings_path);
+                app.status = format!("Active Save: {label}");
+                app.error = false;
+            }),
+        )
+    };
+    let slot_for_export = slot.clone();
+    let export = ui::button(
+        kit,
+        format!("export-save-{}", slot.id),
+        "Export…",
+        Some(&icons::SAVE),
+        ui::Variant::Ghost,
+        ui::Size::Large,
+        app.playing,
+        press(move |app| app.export_save_slot(&slot_for_export)),
+    );
+    astryx::action_card(
+        kit,
+        &format!("save-row-{}", slot.id),
+        &slot.label,
+        &slot.detail,
+        vec![export, control],
+    )
+}
+
+fn saves(app: &App, kit: &Kit) -> El {
+    let mut list = col().w_full().gap(8.0);
+    if let Some(slot) = app.slots.iter().find(|s| s.id == "default") {
+        list = list.child(save_row(app, kit, slot));
+    }
+    let imported: Vec<&SaveSlot> = app.slots.iter().filter(|s| s.id != "default").collect();
+    if !imported.is_empty() {
+        list = list.child(astryx::section(kit, "Imported Saves", None).pt(12.0).key("saves-imported"));
+        for slot in imported {
+            list = list.child(save_row(app, kit, slot));
+        }
+    }
+    let actions = row()
+        .gap(8.0)
+        .child(ui::button(
+            kit,
+            "open-saves-folder",
+            "Open Folder",
+            Some(&icons::FOLDER_OPEN),
+            ui::Variant::Secondary,
+            ui::Size::Large,
+            false,
+            press(|_| open_in_shell(&savedata_dir())),
+        ))
+        .child(ui::button(
+            kit,
+            "import-save",
+            "Import Save…",
+            Some(&icons::UPLOAD),
+            ui::Variant::Primary,
+            ui::Size::Large,
+            app.playing,
+            press(|app| app.import_save_folder()),
+        ));
+    page_frame(
+        kit,
+        "saves-page",
+        "Saves",
+        "Your own progress and any decrypted PS3 saves you imported.",
+        vec![actions],
+    )
+    .child(
+        ui::scroll_area(kit, "saves-scroll", list.pb(12.0)).transition(enter_only(
+            Transition::offset(0.0, 8.0).combined(Transition::opacity()),
+        )),
+    )
+}
+
+fn trophies_page(app: &App, kit: &Kit) -> El {
+    let summary = match &app.trophies {
+        Some(Ok(rows)) => {
+            let unlocked = rows.iter().filter(|t| app.unlocked_trophies.contains(&t.id)).count();
+            format!("{unlocked} / {} Unlocked", rows.len())
+        }
+        _ => String::new(),
+    };
+    let mut summary_el = row().w(150.0).justify_end().center_y();
+    if !summary.is_empty() {
+        summary_el = summary_el.child(
+            text(summary)
+                .font(kit.ty.ui)
+                .color(kit.c.text_base)
+                .key("trophies-summary")
+                .transition(Transition::none()),
+        );
+    }
+    let active_slot = app
+        .slots
+        .iter()
+        .find(|s| s.id == app.settings.save_slot)
+        .map_or("Default Save", |s| s.label.as_str());
+    let page = page_frame(kit, "trophies-page", "Trophies", active_slot, vec![summary_el]);
+
+    match &app.trophies {
+        Some(Ok(_)) => {
+            let mut style = TableStyle::from_kit(kit);
+            style.row_height = 52.0;
+            let table = Table::new(
+                |app: &App| &app.trophy_table,
+                |app: &mut App| &mut app.trophy_table,
+                |app: &App| app.trophies.as_ref().and_then(|c| c.as_ref().ok()).map_or(0, Vec::len),
+                |app: &App, i| {
+                    app.trophies
+                        .as_ref()
+                        .and_then(|c| c.as_ref().ok())
+                        .map_or("".into(), |rows| rows[i].id.to_string().into())
+                },
+            )
+            .style(style)
+            .column(TableColumn::new("icon", "").width(56.0))
+            .column(TableColumn::new("trophy", "Trophy").flex(1.0))
+            .column(TableColumn::new("tier", "Tier").width(100.0))
+            .column(TableColumn::new("status", "Status").width(106.0))
+            .cell(move |app: &App, i, column| {
+                let Some(t) = app.trophies.as_ref().and_then(|c| c.as_ref().ok()).and_then(|rows| rows.get(i)) else {
+                    return Cell::text("");
+                };
+                let unlocked = app.unlocked_trophies.contains(&t.id);
+                let k = ui::theme();
+                let ink = rune::color::hex(t.tier.color_hex()).unwrap_or(k.c.text_base);
+                match column {
+                    "icon" => Cell::el(
+                        match &t.icon {
+                            Some(image) => el()
+                                .size(36.0, 36.0)
+                                .radius(k.radius.md)
+                                .pixels_fit(image.pixels(), SurfaceFit::Fit),
+                            None => el()
+                                .size(36.0, 36.0)
+                                .center()
+                                .radius(k.radius.md)
+                                .fill(k.c.layer_02)
+                                .child(rune::icon(&icons::TROPHY, 18.0).color(ink).a11y_hidden()),
+                        }
+                        .opacity(if unlocked { 1.0 } else { 0.65 }),
+                    ),
+                    "trophy" => Cell::el(
+                        col()
+                            .min_w(0.0)
+                            .gap(3.0)
+                            .child(text(&t.name).font(k.ty.ui_medium).color(k.c.text_strong))
+                            .child(muted(k, &t.detail).truncate()),
+                    ),
+                    "tier" => Cell::el(text(t.tier.label()).font(k.ty.ui).color(ink)),
+                    _ => Cell::el(if unlocked {
+                        astryx::status_badge(k, &icons::CHECK, "Unlocked", Some(k.c.success))
+                    } else {
+                        astryx::status_badge(k, &icons::LOCK, "Locked", None)
+                    }),
+                }
+            })
+            .build(app, kit);
+            page.child(
+                el().w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .pb(16.0)
+                    .child(table)
+                    .transition(enter_only(
+                        Transition::offset(0.0, 8.0).combined(Transition::opacity()),
+                    )),
+            )
+        }
+        Some(Err(err)) => page
+            .child(text("Could Not Load Trophies").font(kit.ty.ui_medium).color(kit.c.danger.fg))
+            .child(muted(kit, err)),
+        None => page.child(muted(kit, "Loading Trophies…")),
+    }
+}
+
 fn view(app: &App, _: &mut Cx<App>) -> El {
     let kit = ui::theme();
     let mut overlays = Vec::new();
     let page = match app.page {
         Page::Garage => garage(app, kit),
         Page::Settings => settings(app, kit, &mut overlays),
+        Page::Controls => controls(app, kit),
+        Page::Saves => saves(app, kit),
+        Page::Trophies => trophies_page(app, kit),
     };
     let shell = col()
         .key("shell")

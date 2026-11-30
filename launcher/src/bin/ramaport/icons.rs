@@ -13,6 +13,11 @@ macro_rules! lucide {
 
 lucide!(FLAG, "flag");
 lucide!(SLIDERS, "sliders-horizontal");
+lucide!(GAMEPAD, "gamepad-2");
+lucide!(TROPHY, "trophy");
 lucide!(FOLDER_OPEN, "folder-open");
 lucide!(PACKAGE, "package");
 lucide!(SAVE, "save");
+lucide!(UPLOAD, "upload");
+lucide!(CHECK, "check");
+lucide!(LOCK, "lock");

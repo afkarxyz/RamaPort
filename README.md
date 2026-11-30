@@ -15,7 +15,7 @@ An unofficial native Windows x64 port of *Cars: Race-O-Rama* (PS3).
 
 ## Getting Started
 
-You need a Direct3D 12-capable graphics driver and a decrypted ISO or extracted game folder. Extract the full ZIP, open `RamaPort.exe`, select your game source, and click **Play**.
+You need a Direct3D 12-capable graphics driver and a decrypted ISO or extracted game folder. Extract the full ZIP, open `RamaPort.exe`, select your game source, and click **Play**. [First-time setup and help with the older 27 MB ZIP](docs/QUICKSTART.md)
 
 [Settings Screenshot](docs/images/ramaport/RamaPort-Settings.png) · [Gameplay Screenshot](docs/images/ramaport/RamaPort-Gameplay.jpg) · [Ultrawide Screenshot](docs/images/ramaport/RamaPort-Ultrawide.jpg)
 

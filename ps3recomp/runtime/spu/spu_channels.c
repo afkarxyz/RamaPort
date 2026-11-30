@@ -20,6 +20,8 @@
 #include "spu_lockstep.h"
 #include "spu_interp.h"    /* spu_lifted_fn / spu_lifted_lookup -- defined below */
 #include "spu_laneprof.h"  /* v96a [LANEPROF] */
+#include "../../third_party/at3_standalone/at3_bridge.h"
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -3705,7 +3707,232 @@ static __attribute__((noinline)) void spu_ib_resolve_full(spu_context* ctx)
         if (p0 + 3 < SPU_LS_SIZE) {
             uint32_t w = ((uint32_t)ctx->ls[p0] << 24) | ((uint32_t)ctx->ls[p0+1] << 16) |
                          ((uint32_t)ctx->ls[p0+2] << 8) | ctx->ls[p0+3];
-            if ((w >> 21) == 0u) {                 /* stop / stopd */
+            /* HLE MultiStream /dev_flash/sys/external/flashATRAC.pic ("MSAI" init, "MSAD" decode) */
+            if (w == 0x4D534149u) {
+                uint32_t out_fn_lsa = ctx->gpr[5]._u32[0] & SPU_LS_MASK;
+                uint32_t dec_entry  = (p0 + 0x10u) & SPU_LS_MASK;
+                if (out_fn_lsa + 3 < SPU_LS_SIZE) {
+                    ctx->ls[out_fn_lsa + 0] = (uint8_t)(dec_entry >> 24);
+                    ctx->ls[out_fn_lsa + 1] = (uint8_t)(dec_entry >> 16);
+                    ctx->ls[out_fn_lsa + 2] = (uint8_t)(dec_entry >> 8);
+                    ctx->ls[out_fn_lsa + 3] = (uint8_t)(dec_entry);
+                }
+                ctx->gpr[3]._u32[0] = 0;
+                ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+                fprintf(stderr, "[spu-ms-atrac] MultiStream flashATRAC HLE initialized (decode_entry=0x%05X)\n", dec_entry);
+                fflush(stderr);
+                return;
+            }
+            if (w == 0x4D534144u) {
+                typedef struct {
+                    void*    dec;
+                    uint32_t codec;
+                    int      channels;
+                    int      block_align;
+                    int      joint_stereo;
+                    int      has_next;
+                    int16_t  last_sample[2];
+                    float    pcm_cur[2][1024];
+                    float    pcm_next[2][1024];
+                } MsAtracSlot;
+                static MsAtracSlot s_ms_slots[128];
+#ifdef _WIN32
+                static SRWLOCK s_ms_lock = SRWLOCK_INIT;
+                AcquireSRWLockExclusive(&s_ms_lock);
+#else
+                static pthread_mutex_t s_ms_lock = PTHREAD_MUTEX_INITIALIZER;
+                pthread_mutex_lock(&s_ms_lock);
+#endif
+                uint32_t in_lsa    = ctx->gpr[3]._u32[0] & SPU_LS_MASK;
+                uint32_t out_lsa   = ctx->gpr[4]._u32[0] & SPU_LS_MASK;
+                int32_t  need      = (int32_t)ctx->gpr[6]._u32[0];
+                uint32_t desc_lsa  = ctx->gpr[7]._u32[0] & SPU_LS_MASK;
+                uint32_t state_lsa = ctx->gpr[8]._u32[0] & SPU_LS_MASK;
+                if (need < 0) need = 0;
+                if (need > 2024) need = 2024;
+
+                /* MultiStream mode 0 (LS[0x32800] == 0) requests 2*step samples (current tick +
+                 * 1-tick resampler lookahead) and advances file_off/pos by step = need >> 1. */
+                uint32_t ls_32800 = ((uint32_t)ctx->ls[0x32800] << 24) | ((uint32_t)ctx->ls[0x32801] << 16) |
+                                    ((uint32_t)ctx->ls[0x32802] << 8)  | ctx->ls[0x32803];
+                int32_t step = (ls_32800 == 0u) ? (need >> 1) : need;
+                if (step > 1023) step = 1023;
+
+                int channels = (int)ctx->ls[(desc_lsa + 0x2Eu) & SPU_LS_MASK];
+                if (channels < 1) channels = 1;
+                if (channels > 2) channels = 2;
+
+                const uint8_t* cp = &ctx->ls[(desc_lsa + 0x2D0u) & SPU_LS_MASK];
+                uint32_t codec = ((uint32_t)cp[0] << 24) | ((uint32_t)cp[1] << 16) | ((uint32_t)cp[2] << 8) | cp[3];
+                int block_align = (codec == 4) ? (96 * ((channels + 1) & ~1))
+                                : (codec == 6) ? (192 * channels)
+                                               : (152 * channels);
+
+                const uint8_t* sp_idx = &ctx->ls[0x3CBC0];
+                uint32_t stream_idx = (((uint32_t)sp_idx[0] << 24) | ((uint32_t)sp_idx[1] << 16) |
+                                       ((uint32_t)sp_idx[2] << 8) | sp_idx[3]) & 127u;
+
+                /* state_lsa+0x8D0 (pos) is part of the per-stream state DMA'd to/from main RAM:
+                 * MultiStream sets pos = 1024 on stream start/loop, while continuing ticks keep 0 <= pos < 1024. */
+                uint8_t* pos_p = &ctx->ls[(state_lsa + 0x8D0u) & SPU_LS_MASK];
+                int32_t pos = (int32_t)(((uint32_t)pos_p[0] << 24) | ((uint32_t)pos_p[1] << 16) |
+                                        ((uint32_t)pos_p[2] << 8)  | pos_p[3]);
+                if (pos < 0 || pos > 1024) pos = 1024;
+
+                int js_want = 0;
+                if (channels == 2) {
+                    if (codec == 4) js_want = 1;
+                    else if (pos >= 1024 && in_lsa + (uint32_t)block_align <= SPU_LS_SIZE) {
+                        const uint8_t* fr = &ctx->ls[in_lsa];
+                        if ((fr[block_align / 2] & 0xFCu) == 0xA0u) js_want = 0;
+                        else if ((fr[block_align - 1] & 0xC0u) == 0xC0u) js_want = 1;
+                    } else if (s_ms_slots[stream_idx].dec) {
+                        js_want = s_ms_slots[stream_idx].joint_stereo;
+                    }
+                }
+
+                MsAtracSlot* sl = &s_ms_slots[stream_idx];
+                int need_reopen = (!sl->dec || sl->channels != channels ||
+                                   sl->block_align != block_align || sl->codec != codec ||
+                                   (pos >= 1024 && sl->joint_stereo != js_want));
+                if (need_reopen) {
+                    if (sl->dec) { at3_close(sl->dec); sl->dec = NULL; }
+                    sl->dec = at3_open(channels, block_align, js_want);
+                    sl->codec = codec;
+                    sl->channels = channels;
+                    sl->block_align = block_align;
+                    sl->joint_stereo = js_want;
+                    sl->has_next = 0;
+                    sl->last_sample[0] = 0;
+                    sl->last_sample[1] = 0;
+                    memset(sl->pcm_cur, 0, sizeof(sl->pcm_cur));
+                    memset(sl->pcm_next, 0, sizeof(sl->pcm_next));
+                    pos = 1024;
+                } else if (pos >= 1024) {
+                    /* New voice or loop on this stream slot with identical format: flush IMDCT/QMF overlap. */
+                    at3_flush(sl->dec);
+                    sl->has_next = 0;
+                    sl->last_sample[0] = 0;
+                    sl->last_sample[1] = 0;
+                }
+
+                float pcm_next2[2][1024];
+                int has_next2 = 0;
+
+                #define MS_DECODE_FRAME(LSA_OFF, DST_PCM) do { \
+                    uint32_t _fo = (LSA_OFF) & SPU_LS_MASK; \
+                    int _ok = 0; \
+                    if (_fo + (uint32_t)block_align <= SPU_LS_SIZE && sl->dec) { \
+                        const uint8_t* _fr = &ctx->ls[_fo]; \
+                        int _sync = ((_fr[0] & 0xFCu) == 0xA0u); \
+                        if (_sync && channels == 2) { \
+                            if (sl->joint_stereo) _sync = ((_fr[block_align - 1] & 0xC0u) == 0xC0u); \
+                            else                  _sync = ((_fr[block_align / 2] & 0xFCu) == 0xA0u); \
+                        } \
+                        if (_sync) { \
+                            int _nsamp = 0; \
+                            if (at3_decode(sl->dec, (DST_PCM)[0], (DST_PCM)[1], &_nsamp, _fr, block_align) >= 0) \
+                                _ok = 1; \
+                        } \
+                    } \
+                    if (!_ok) memset((DST_PCM), 0, sizeof(DST_PCM)); \
+                } while (0)
+
+                if (pos >= 1024) {
+                    /* Initial tick of stream/loop: EF60 DMA'd ceil(need/1024) frames starting at
+                     * Frame 0 into in_lsa, and EFB4 already advanced file_off to Frame 1. */
+                    if (need > 0) {
+                        MS_DECODE_FRAME(in_lsa, sl->pcm_cur);
+                        if (need > 1024) {
+                            MS_DECODE_FRAME(in_lsa + (uint32_t)block_align, sl->pcm_next);
+                            sl->has_next = 1;
+                        } else {
+                            sl->has_next = 0;
+                        }
+                        pos = 0;
+                    }
+                } else {
+                    /* Continuing tick (0 <= pos < 1024): EF60 DMA'd n_dma = ceil(max(pos+need-1024,0)/1024)
+                     * frames starting at Frame (F+1) into in_lsa (0 frames when pos+need <= 1024!). */
+                    int32_t n_dma = (pos + need > 1024) ? ((pos + need - 1024 + 1023) >> 10) : 0;
+                    if (n_dma >= 1 && !sl->has_next) {
+                        MS_DECODE_FRAME(in_lsa, sl->pcm_next);
+                        sl->has_next = 1;
+                    }
+                    if (n_dma >= 2) {
+                        MS_DECODE_FRAME(in_lsa + (uint32_t)block_align, pcm_next2);
+                        has_next2 = 1;
+                    }
+                }
+
+                #undef MS_DECODE_FRAME
+
+                int total_out = need + 24;
+                for (int c = 0; c < channels; c++) {
+                    uint32_t base = (out_lsa + (uint32_t)c * 0x1000u) & SPU_LS_MASK;
+                    int16_t s16 = sl->last_sample[c];
+                    for (int i = 0; i < total_out; i++) {
+                        int idx = pos + i;
+                        int have_val = 0;
+                        float sample_f = 0.0f;
+                        if (idx < 1024) {
+                            sample_f = sl->pcm_cur[c][idx];
+                            have_val = 1;
+                        } else if (idx < 2048 && sl->has_next) {
+                            sample_f = sl->pcm_next[c][idx - 1024];
+                            have_val = 1;
+                        } else if (idx < 3072 && has_next2) {
+                            sample_f = pcm_next2[c][idx - 2048];
+                            have_val = 1;
+                        }
+                        if (have_val) {
+                            int32_t vi = (int32_t)lrintf(sample_f * 32767.0f);
+                            if (vi >  32767) vi =  32767;
+                            if (vi < -32768) vi = -32768;
+                            s16 = (int16_t)vi;
+                            if (i < need) sl->last_sample[c] = s16;
+                        } else {
+                            s16 = sl->last_sample[c];
+                        }
+                        uint32_t o = (base + (uint32_t)i * 2u) & SPU_LS_MASK;
+                        ctx->ls[o + 0] = (uint8_t)((uint16_t)s16 >> 8);
+                        ctx->ls[o + 1] = (uint8_t)((uint16_t)s16 & 0xFFu);
+                    }
+                }
+
+                if (pos < 1024) {
+                    pos += step;
+                    if (pos >= 1024) {
+                        /* Matches EFB4's exact (step + old_pos > 1023) file_off += block_align advance. */
+                        if (sl->has_next) {
+                            memcpy(sl->pcm_cur, sl->pcm_next, sizeof(sl->pcm_cur));
+                        } else {
+                            memset(sl->pcm_cur, 0, sizeof(sl->pcm_cur));
+                        }
+                        if (has_next2) {
+                            memcpy(sl->pcm_next, pcm_next2, sizeof(sl->pcm_next));
+                            sl->has_next = 1;
+                        } else {
+                            sl->has_next = 0;
+                        }
+                        pos -= 1024;
+                    }
+                }
+                uint32_t upos = (uint32_t)pos;
+                pos_p[0] = (uint8_t)(upos >> 24);
+                pos_p[1] = (uint8_t)(upos >> 16);
+                pos_p[2] = (uint8_t)(upos >> 8);
+                pos_p[3] = (uint8_t)(upos);
+#ifdef _WIN32
+                ReleaseSRWLockExclusive(&s_ms_lock);
+#else
+                pthread_mutex_unlock(&s_ms_lock);
+#endif
+                ctx->gpr[3]._u32[0] = 0;
+                ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+                return;
+            }
+            if ((w >> 21) == 0u && (p0 >= 0x100u || w != 0u)) { /* stop / stopd (never null pc=0 w=0) */
                 ctx->stop_code = w & 0x3FFFu;
                 static int _n = 0;
                 if ((_n < 8 && _n++ < 8))

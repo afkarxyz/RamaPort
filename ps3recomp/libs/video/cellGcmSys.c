@@ -1533,10 +1533,31 @@ volatile long g_rsx_idle_wait = 0;
 int v243c_rfbound_on(void);                    /* v243C RFBOUND (defined below) */
 extern volatile long long g_v243c_st[16];
 static volatile long long g_v243c_last_put_qpc;
+static volatile int s_last_drain_blocked = 0;
+
+int cellGcm_fifo_has_work(void)
+{
+    if (!s_gcm_context_ea && !s_gcm_syscall_mode) return 0;
+    return vm_read32(GCM_CONTROL_GUEST_ADDR + 0) != s_fifo_getoff;
+}
+
+int cellGcm_fifo_has_unblocked_work(void)
+{
+    if (s_last_drain_blocked) return 0;
+    return cellGcm_fifo_has_work();
+}
+
+void cellGcm_fifo_kick(void)
+{
+    HANDLE ev = (HANDLE)cellGcm_fifo_kick_event();
+    if (ev) SetEvent(ev);
+}
+
 void cellGcm_put_kick(void)
 {
     if (__builtin_expect(v243c_rfbound_on(), 0)) {   /* v243C RFBOUND: guest put stores */
         LARGE_INTEGER q; QueryPerformanceCounter(&q); g_v243c_last_put_qpc = q.QuadPart; g_v243c_st[0]++; }
+    s_last_drain_blocked = 0;
     /* Keep kicks made BETWEEN the last drain and entering the wait. Testing
      * idle alone lost that notification and added a full 4ms timeout. Coalesce
      * active-period stores so we do not issue a kernel call for every PUT. */
@@ -1547,11 +1568,13 @@ void cellGcm_put_kick(void)
 }
 void cellGcm_fifo_kick_wait(unsigned ms)
 {
+    if (cellGcm_fifo_has_unblocked_work()) return;
     static int on = -1;
     if (on < 0) { const char* e = getenv("GCM_FIFO_KICK"); on = (e && *e == '0') ? 0 : 1; }
     HANDLE ev = on ? (HANDLE)cellGcm_fifo_kick_event() : NULL;
     if (ev) {
         InterlockedExchange(&s_gcm_kick_pending, 0);
+        if (cellGcm_fifo_has_unblocked_work()) return;
         WaitForSingleObject(ev, ms);
     }
     else    Sleep(ms);
@@ -1928,7 +1951,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                       if (!jts_tmo_us) {
                           QueryPerformanceFrequency(&jts_freq);
                           const char* e = getenv("GCM_JTS_TIMEOUT_US");
-                          jts_tmo_us = (e && *e) ? atoll(e) : 1500LL;
+                          jts_tmo_us = (e && *e) ? atoll(e) : 5000LL;
                       }
                       LARGE_INTEGER now_q;
                       QueryPerformanceCounter(&now_q);
@@ -1947,6 +1970,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                           } while (now_us < spin_end);
                       }
                       if (vm_read32(ea) != w) {
+                          atomic_thread_fence(memory_order_acquire);
                           jts_patched++;
                           if (jts_patched <= 6)
                               fprintf(stderr, "[JTS] hole @0x%08X patched -> 0x%08X (after %lld us, #%lu)\n",
@@ -1975,9 +1999,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
               s_fifo_getoff = tgt; }
             continue;
         }
-        if ((w & 3) == 2) {                    /* CALL: offset | 2 */
+        if ((w & 0xE0000003u) == 2u) {         /* CALL: offset | 2 (top 3 bits must be 0) */
             { u32 tgt = w & 0x1FFFFFFCu;
-              if (!gcm_io2ea(tgt)) { gcm_fifo_bad_branch("CALL", tgt, w); gcm_fifo_resync_why("unmapped-CALL", &s_fifo_getoff, put); break; }
+              if (!gcm_io2ea(tgt)) { gcm_fifo_bad_branch("CALL", tgt, w); gcm_fifo_dump_around(s_fifo_getoff); gcm_fifo_resync_why("unmapped-CALL", &s_fifo_getoff, put); break; }
               s_fifo_calloff = s_fifo_getoff + 4;
               s_fifo_getoff  = tgt; }
             continue;
@@ -2161,7 +2185,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
             }
         }
                 }
-                if (sem_blocked) break;
+                if (sem_blocked) { why = "sema-wait"; break; }
                 s_fifo_getoff += 4 + count * 4;
                 continue;
             }
@@ -2616,7 +2640,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
       } else burned = 0; }
 
     { static u32 last = 0xFFFFFFFFu; static int stuck = 0;
-      if (s_fifo_getoff == last && s_fifo_getoff != put && strcmp(why, "jts-wait") != 0) {
+      const int wait_reason = (strcmp(why, "jts-wait") == 0 || strcmp(why, "sema-wait") == 0);
+      s_last_drain_blocked = wait_reason;
+      if (s_fifo_getoff == last && s_fifo_getoff != put && !wait_reason) {
           if (++stuck >= 8) { gcm_fifo_dump_around(s_fifo_getoff);
                              gcm_fifo_resync_why("stuck-get", &s_fifo_getoff, put); stuck = 0; }
       } else { stuck = 0; last = s_fifo_getoff; } }

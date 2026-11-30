@@ -23,6 +23,7 @@
 #include <string.h>
 
 #include <SDL3/SDL_init.h>
+#include <SDL3/SDL_events.h>
 #include <SDL3/SDL_gamepad.h>
 #include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_error.h>
@@ -34,10 +35,10 @@
 /* Defined here and, for builds without this file, by the title (selectany: whichever is linked wins). */
 __declspec(selectany) volatile uint32_t g_pad_lightbar_rgb = 0;
 
-#define SDLFN(X) X(SDL_Init) X(SDL_SetHint) X(SDL_GetError) X(SDL_free) X(SDL_GetGamepads) X(SDL_OpenGamepad) \
-    X(SDL_CloseGamepad) X(SDL_GamepadConnected) X(SDL_GetGamepadID) X(SDL_GetGamepadType) X(SDL_GetGamepadName) \
-    X(SDL_GetGamepadButton) X(SDL_GetGamepadAxis) X(SDL_UpdateGamepads) X(SDL_RumbleGamepad) X(SDL_SetGamepadLED) \
-    X(SDL_SetGamepadPlayerIndex) X(SDL_GetGamepadConnectionState) X(SDL_GetGamepadTypeForID)
+#define SDLFN(X) X(SDL_Init) X(SDL_SetHint) X(SDL_GetError) X(SDL_free) X(SDL_PumpEvents) X(SDL_GetGamepads) \
+    X(SDL_OpenGamepad) X(SDL_CloseGamepad) X(SDL_GamepadConnected) X(SDL_GetGamepadID) X(SDL_GetGamepadType) \
+    X(SDL_GetGamepadName) X(SDL_GetGamepadButton) X(SDL_GetGamepadAxis) X(SDL_UpdateGamepads) X(SDL_RumbleGamepad) \
+    X(SDL_SetGamepadLED) X(SDL_SetGamepadPlayerIndex) X(SDL_GetGamepadConnectionState) X(SDL_GetGamepadTypeForID)
 #define SDL_DECL(n) static __typeof__(n)* p_##n;
 SDLFN(SDL_DECL)
 
@@ -229,6 +230,7 @@ void pad_sdl3_update(void)
         s_state = start() ? 1 : -1;
     }
     if (s_state < 0) return;
+    p_SDL_PumpEvents();
     p_SDL_UpdateGamepads();
     const unsigned long long now = GetTickCount64();
     for (int i = s_nopen - 1; i >= 0; i--) if (!p_SDL_GamepadConnected(s_open[i].gp)) close_pad(i);

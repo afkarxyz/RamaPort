@@ -255,6 +255,21 @@ static inline __attribute__((always_inline)) void spu_dma_copy(uint8_t* d, const
 #endif
     memcpy(d, s, n);
 }
+/* Edge Geometry / fragment-patch SPU jobs overwrite an RSX Jump-To-Self (JTS,
+ * 0x20xxxxxx) word at offset 0 of a FIFO pushbuffer hole. Write bytes [16..n)
+ * first, issue a release fence, and commit the head quadword [0..16) last so
+ * the RSX FIFO thread never wakes on a patched JTS word while the tail of the
+ * hole still holds stale ring-buffer bytes. */
+static inline __attribute__((always_inline)) void spu_dma_put_copy(uint8_t* d, const uint8_t* s, uint32_t n)
+{
+    if (n > 16u) {
+        spu_dma_copy(d + 16u, s + 16u, n - 16u);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __builtin_memcpy(d, s, 16u);
+        return;
+    }
+    spu_dma_copy(d, s, n);
+}
 static inline int mfc_do_transfer_fast(spu_context* spu, uint32_t lsa, uint64_t ea,
                                        uint32_t size, uint32_t cmd)
 {
@@ -322,14 +337,14 @@ static inline int mfc_do_transfer_fast(spu_context* spu, uint32_t lsa, uint64_t 
         if (span_reserved) {
             if (dmastat) st->n_resv++;
             if (a0 == a1) spu_lockline_lock_ea(a0); else spu_lockline_lock();
-            spu_dma_copy(ea_ptr, ls_ptr, size);
+            spu_dma_put_copy(ea_ptr, ls_ptr, size);
             for (uint32_t a = a0; ; a += 128u) {
                 if (spu_coh_is_reserved(a)) spu_coh_notify_write_except(a, spu);
                 if (a == a1) break;
             }
             if (a0 == a1) spu_lockline_unlock_ea(a0); else spu_lockline_unlock();
         } else {
-            spu_dma_copy(ea_ptr, ls_ptr, size);
+            spu_dma_put_copy(ea_ptr, ls_ptr, size);
             for (uint32_t a = a0; ; a += 128u) {
                 if (spu_coh_is_reserved(a)) {
                     spu_lockline_lock_ea(a);
@@ -883,14 +898,14 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
             if (span_reserved) {
                 /* v32d: one line -> that line's stripe; a multi-line span -> all stripes */
                 if (a0 == a1) spu_lockline_lock_ea(a0); else spu_lockline_lock();
-                memcpy(ea_ptr, ls_ptr, size);
+                spu_dma_put_copy(ea_ptr, ls_ptr, size);
                 for (uint32_t a = a0; ; a += 128u) {
                     if (spu_coh_is_reserved(a)) spu_coh_notify_write_except(a, spu);
                     if (a == a1) break;
                 }
                 if (a0 == a1) spu_lockline_unlock_ea(a0); else spu_lockline_unlock();
             } else {
-                memcpy(ea_ptr, ls_ptr, size);
+                spu_dma_put_copy(ea_ptr, ls_ptr, size);
                 for (uint32_t a = a0; ; a += 128u) {
                     if (spu_coh_is_reserved(a)) {
                         spu_lockline_lock_ea(a);
@@ -977,6 +992,9 @@ static inline int mfc_run_list(spu_context* spu, uint32_t elem_lsa,
             const uint32_t psz = spu_ls_read32(spu, pel) & 0x7FFF;
             if (psz) v246c_pf_range(vm_base + spu_ls_read32(spu, pel + 4), psz);
         }
+    int jts_deferred = 0;
+    uint32_t jts_lsa = 0;
+    uint64_t jts_ea  = 0;
     for (uint32_t i = 0; i < num_left; i++) {
         uint32_t el = (elem_lsa + i * 8) & SPU_LS_MASK;
         if (v246c_d && i + v246c_d < num_left) {
@@ -1001,12 +1019,34 @@ static inline int mfc_run_list(spu_context* spu, uint32_t elem_lsa,
              * 1/2/4/8-byte transfers. The EA supplies its byte offset within
              * the first quadword. Keep the rounded cursor for stall/resume. */
             uint32_t transfer_lsa = (dest_lsa & ~15u) | (eal & 15u);
-            int rc = mfc_do_transfer(spu, transfer_lsa, ea, xfer_size, base_cmd);
-            if (rc != 0) return rc;
+            if (i == 0 && num_left > 1 && !stall_notify && mfc_is_put(base_cmd) &&
+                xfer_size >= 16u && (xfer_size & 15u) == 0u &&
+                (((transfer_lsa ^ eal) & 15u) == 0u) && eal >= 0x10000u &&
+                ((transfer_lsa & SPU_LS_MASK) + xfer_size <= SPU_LS_SIZE) &&
+                mfc_ea_range_committed(ea, xfer_size) &&
+                (vm_base[eal] & 0xE0u) == 0x20u) {
+                /* Multi-element PUTL overwriting an RSX JTS word at element 0:
+                 * commit the JTS head quadword after the rest of the list lands. */
+                jts_deferred = 1;
+                jts_lsa = transfer_lsa;
+                jts_ea  = ea;
+                if (xfer_size > 16u) {
+                    int rc = mfc_do_transfer(spu, transfer_lsa + 16u, ea + 16u, xfer_size - 16u, base_cmd);
+                    if (rc != 0) return rc;
+                }
+            } else {
+                int rc = mfc_do_transfer(spu, transfer_lsa, ea, xfer_size, base_cmd);
+                if (rc != 0) return rc;
+            }
             dest_lsa = (dest_lsa & ~15u) + ((xfer_size + 15u) & ~15u);
         }
 
         if (stall_notify) {
+            if (jts_deferred) {
+                __atomic_thread_fence(__ATOMIC_RELEASE);
+                mfc_do_transfer(spu, jts_lsa, jts_ea, 16u, base_cmd);
+                jts_deferred = 0;
+            }
             uint32_t t = tag & 0x1F;
             spu->list_stall_elem_lsa[t]  = (el + 8) & SPU_LS_MASK;
             spu->list_stall_remaining[t] = num_left - i - 1;
@@ -1040,6 +1080,10 @@ static inline int mfc_run_list(spu_context* spu, uint32_t elem_lsa,
                         spu->ls[0x12A6], spu->ls[0x12A7]); }
             return 0;
         }
+    }
+    if (jts_deferred) {
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        mfc_do_transfer(spu, jts_lsa, jts_ea, 16u, base_cmd);
     }
     return 0;
 }

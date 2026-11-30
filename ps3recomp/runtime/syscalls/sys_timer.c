@@ -217,6 +217,8 @@ int64_t sys_timer_usleep(ppu_context* ctx)
     { extern int ps3_spurs_kick_us(void); extern void ps3_spurs_kick(void);
       static int s_kus = -2; if (s_kus == -2) s_kus = ps3_spurs_kick_us();
       if (s_kus >= 0 && usec <= (uint64_t)s_kus) ps3_spurs_kick(); }
+    { extern int cellGcm_fifo_has_work(void); extern void cellGcm_fifo_kick(void);
+      if (usec <= 500 && cellGcm_fifo_has_work()) cellGcm_fifo_kick(); }
 
     /* v183 PS3_USLEEP_CAP=<lr-hex>:<us>[,<lr-hex>:<us>...]: shorten the sleep of a known POLL site.
      * A poll loop re-checks its condition after every usleep, so waking early only makes it notice

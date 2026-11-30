@@ -187,6 +187,51 @@ struct IsoDirHandle {
 };
 static IsoFd g_iso_fd[FS_MAX];
 static IsoDirHandle g_iso_dir[FS_MAX];
+
+struct MemFd {
+    bool active = false;
+    const uint8_t* data = nullptr;
+    uint64_t size = 0;
+    uint64_t pos = 0;
+};
+static MemFd g_mem_fd[FS_MAX];
+
+/* Minimal valid big-endian EM_SPU ELF for /dev_flash/sys/external/flashATRAC.pic when no firmware dump is installed.
+ * MultiStream's PPU loader (cellMSATRACInit) parses the ELF section headers, DMAs the 128-byte payload to SPU LS,
+ * calls the init entry ("MSAI" -> returns decode entry +0x10), and calls the decode entry ("MSAD" -> HLE ATRAC3). */
+static const uint8_t* fs_lookup_synthetic_flash_file(const char* gpath, uint64_t* out_size)
+{
+    if (!gpath) return nullptr;
+    if (strcmp(gpath, "/dev_flash/sys/external/flashATRAC.pic") == 0) {
+        static uint8_t s_pic[0x180];
+        static bool s_inited = false;
+        if (!s_inited) {
+            memset(s_pic, 0, sizeof(s_pic));
+            /* Elf32_Ehdr (big-endian, EM_SPU = 0x0017, e_entry = 0, e_shoff = 0x40, e_shentsize = 0x28, e_shnum = 2) */
+            s_pic[0x00] = 0x7F; s_pic[0x01] = 'E'; s_pic[0x02] = 'L'; s_pic[0x03] = 'F';
+            s_pic[0x04] = 1;    s_pic[0x05] = 2;   s_pic[0x06] = 1;
+            s_pic[0x11] = 2;    /* ET_EXEC */
+            s_pic[0x13] = 0x17; /* EM_SPU */
+            s_pic[0x17] = 1;    /* EV_CURRENT */
+            s_pic[0x23] = 0x40; /* e_shoff */
+            s_pic[0x2F] = 0x28; /* e_shentsize */
+            s_pic[0x31] = 0x02; /* e_shnum */
+            /* Elf32_Shdr[1] @ 0x68: SHT_PROGBITS, SHF_ALLOC|SHF_EXECINSTR, addr=0, offset=0x100, size=0x20 */
+            s_pic[0x68 + 0x07] = 0x01; /* SHT_PROGBITS */
+            s_pic[0x68 + 0x0B] = 0x06; /* SHF_ALLOC | SHF_EXECINSTR */
+            s_pic[0x68 + 0x12] = 0x01; /* sh_offset = 0x00000100 (128-byte aligned for MFC DMA) */
+            s_pic[0x68 + 0x17] = 0x20; /* sh_size = 0x20 ((0x20 & -128) + 128 = 128 bytes DMA'd) */
+            s_pic[0x68 + 0x23] = 0x80; /* sh_addralign = 128 */
+            /* Payload @ 0x100: SPU HLE magic sentinels intercepted in spu_indirect_branch */
+            s_pic[0x100] = 'M'; s_pic[0x101] = 'S'; s_pic[0x102] = 'A'; s_pic[0x103] = 'I';
+            s_pic[0x110] = 'M'; s_pic[0x111] = 'S'; s_pic[0x112] = 'A'; s_pic[0x113] = 'D';
+            s_inited = true;
+        }
+        if (out_size) *out_size = sizeof(s_pic);
+        return s_pic;
+    }
+    return nullptr;
+}
 static std::mutex g_iso_init_mu;
 static int g_iso_ready = 0;
 static std::string g_iso_path;
@@ -525,6 +570,20 @@ static void cellFsOpen(ppu_context* ctx)
     }
     int hfd = open(hpath, oflags | O_BINARY, 0666);
     if (hfd < 0) {
+        uint64_t syn_size = 0;
+        const uint8_t* syn_data = (acc == CELL_FS_O_RDONLY) ? fs_lookup_synthetic_flash_file(gpath, &syn_size) : nullptr;
+        if (syn_data) {
+            int fd = fd_alloc_file((FILE*)(uintptr_t)1);
+            if (fd < 0) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+            g_mem_fd[fd] = { true, syn_data, syn_size, 0 };
+            if (fd_ptr) vm_write32(fd_ptr, (uint32_t)fd);
+            strncpy(g_fd_path[fd], gpath, sizeof g_fd_path[fd] - 1);
+            g_fd_path[fd][sizeof g_fd_path[fd] - 1] = 0;
+            fprintf(stderr, "[fs] synthetic firmware open '%s' -> fd %d (size=%llu)\n",
+                    gpath, fd, (unsigned long long)syn_size);
+            ctx->gpr[3] = CELL_OK;
+            return;
+        }
         fprintf(stderr, "[fs] open FAIL '%s' -> '%s'\n", gpath, hpath);
         ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return;
     }
@@ -662,6 +721,12 @@ static void cellFsClose(ppu_context* ctx)
     if (getenv("FS_CALLER")) { char w[64]="?"; ppu_guest_caller(w,sizeof w);
         fprintf(stderr, "[fs] close fd=%d  (by %s)\n", fd, w); }
     if (fd >= 0 && fd < FS_MAX && g_files[fd]) {
+        if (g_mem_fd[fd].active) {
+            g_mem_fd[fd] = {};
+            g_files[fd] = nullptr;
+            ctx->gpr[3] = CELL_OK;
+            return;
+        }
         if (g_fd_usm[fd] && getenv("PS3_FSLOG_READS")) fprintf(stderr, "[USMRD] CLOSE usm fd=%d\n", fd);
         fclose(g_files[fd]); g_files[fd] = nullptr; g_fd_usm[fd] = 0;
         g_iso_fd[fd] = {};
@@ -699,6 +764,19 @@ static void cellFsRead(ppu_context* ctx)
     uint64_t nbytes = ctx->gpr[5];
     uint32_t nread_ptr = (uint32_t)ctx->gpr[6];
     if (fd < 0 || fd >= FS_MAX || !g_files[fd]) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+    if (g_mem_fd[fd].active) {
+        if (ppu_vm_size && (uint64_t)buf + nbytes > ppu_vm_size) nbytes = ppu_vm_size - buf;
+        uint64_t rem = g_mem_fd[fd].pos < g_mem_fd[fd].size ? (g_mem_fd[fd].size - g_mem_fd[fd].pos) : 0;
+        if (nbytes > rem) nbytes = rem;
+        if (nbytes > 0) {
+            fs_prefault(buf, nbytes);
+            memcpy(vm_base + buf, g_mem_fd[fd].data + g_mem_fd[fd].pos, (size_t)nbytes);
+            g_mem_fd[fd].pos += nbytes;
+        }
+        if (nread_ptr) vm_write64(nread_ptr, nbytes);
+        ctx->gpr[3] = CELL_OK;
+        return;
+    }
     if (g_iso_fd[fd].active) {
         if (ppu_vm_size && (uint64_t)buf + nbytes > ppu_vm_size) nbytes = ppu_vm_size - buf;
         uint64_t rem = g_iso_fd[fd].pos < g_iso_fd[fd].size ? (g_iso_fd[fd].size - g_iso_fd[fd].pos) : 0;
@@ -895,6 +973,17 @@ static void cellFsLseek(ppu_context* ctx)
     uint32_t wh   = (uint32_t)ctx->gpr[5];
     uint32_t pos_ptr = (uint32_t)ctx->gpr[6];
     if (fd < 0 || fd >= FS_MAX || !g_files[fd]) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+    if (g_mem_fd[fd].active) {
+        int64_t next = (wh == CELL_FS_SEEK_END) ? ((int64_t)g_mem_fd[fd].size + off)
+                     : (wh == CELL_FS_SEEK_CUR) ? ((int64_t)g_mem_fd[fd].pos + off)
+                     : off;
+        if (next < 0) next = 0;
+        if ((uint64_t)next > g_mem_fd[fd].size) next = (int64_t)g_mem_fd[fd].size;
+        g_mem_fd[fd].pos = (uint64_t)next;
+        if (pos_ptr) vm_write64(pos_ptr, g_mem_fd[fd].pos);
+        ctx->gpr[3] = CELL_OK;
+        return;
+    }
     if (g_iso_fd[fd].active) {
         int64_t next = (wh == CELL_FS_SEEK_END) ? ((int64_t)g_iso_fd[fd].size + off)
                      : (wh == CELL_FS_SEEK_CUR) ? ((int64_t)g_iso_fd[fd].pos + off)
@@ -956,6 +1045,12 @@ static void cellFsStat(ppu_context* ctx)
     host_path(hpath, sizeof hpath, gpath);
     struct stat st;
     if (stat(hpath, &st) != 0) {
+        uint64_t syn_size = 0;
+        if (fs_lookup_synthetic_flash_file(gpath, &syn_size)) {
+            if (sb) write_stat(sb, CELL_FS_S_IFREG | 0x1B6, syn_size);
+            ctx->gpr[3] = CELL_OK;
+            return;
+        }
         if (getenv("PS3_FSLOG")) fprintf(stderr, "[fs] stat '%s' -> ENOENT\n", gpath);
         ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return;
     }
@@ -972,6 +1067,11 @@ static void cellFsFstat(ppu_context* ctx)
     int fd      = (int)(uint32_t)ctx->gpr[3];
     uint32_t sb = (uint32_t)ctx->gpr[4];
     if (fd < 0 || fd >= FS_MAX || !g_files[fd]) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+    if (g_mem_fd[fd].active) {
+        if (sb) write_stat(sb, CELL_FS_S_IFREG | 0x1B6, g_mem_fd[fd].size);
+        ctx->gpr[3] = CELL_OK;
+        return;
+    }
     if (g_iso_fd[fd].active) {
         if (sb) write_stat(sb, CELL_FS_S_IFREG | 0x1B6, g_iso_fd[fd].size);
         ctx->gpr[3] = CELL_OK;

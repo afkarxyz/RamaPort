@@ -96,10 +96,13 @@ void     cellGcmTickVBlank(void);
 #ifdef _WIN32
 void     cellGcm_fifo_kick_wait(unsigned ms);
 #endif
+int      cellGcm_fifo_has_work(void);
+int      cellGcm_fifo_has_unblocked_work(void);
 void     cellGcmTickFlip(void);
 int      cellGcm_take_flip_pending(void);
 void     cellGcm_rsx_process_fifo(void);      /* drain get -> put */
 unsigned cellGcm_flip_request_count(void);
+extern volatile int g_fifo_where;
 }
 
 /* ---------------------------------------------------------------------------
@@ -172,6 +175,11 @@ extern "C" unsigned ppu_boot_frames_presented(void)
 static void present_guest_frame(void)
 {
     rsx_backend_present();
+    /* Signal flip completion once the completed guest frame batch has been
+     * handed to the triple-buffered DXGI Flip-Model swapchain; the game's
+     * explicit VBlank counter check (0x00230B90) still enforces exact 60/30 Hz
+     * pacing without penalizing a 16.8 ms heavy scene with a 33.3 ms double-VBlank. */
+    cellGcmTickFlip();
     /* This thread increments and guest threads read, so interlocked rather
      * than a volatile ++, which on arm64 is neither atomic nor a fence. */
     InterlockedIncrement(&g_frames_presented);
@@ -207,7 +215,31 @@ static DWORD WINAPI frame_clock(LPVOID)
 
     for (;;) {
 #ifdef _WIN32
-        cellGcm_fifo_kick_wait(1);
+        if (!cellGcm_fifo_has_unblocked_work()) {
+            QueryPerformanceCounter(&qpc_now);
+            LONGLONG rem_ticks = next_qpc - qpc_now.QuadPart;
+            LONGLONG rem_us = (rem_ticks * 1000000LL) / qpc_freq.QuadPart;
+            g_fifo_where = 1;
+            if (rem_us > 2000) {
+                if (cellGcm_fifo_has_work()) {
+                    SwitchToThread();
+                } else {
+                    cellGcm_fifo_kick_wait(1);
+                }
+            } else if (rem_us > 0) {
+                /* Precision wait across the final <= 2 ms before VBlank so Windows
+                 * 1 ms timer ticks never delay 60.00 Hz VBlank delivery. */
+                do {
+                    if (cellGcm_fifo_has_unblocked_work()) break;
+                    if (rem_us > 250) SwitchToThread();
+                    else YieldProcessor();
+                    QueryPerformanceCounter(&qpc_now);
+                    rem_ticks = next_qpc - qpc_now.QuadPart;
+                    rem_us = (rem_ticks * 1000000LL) / qpc_freq.QuadPart;
+                } while (rem_ticks > 0);
+            }
+            g_fifo_where = 0;
+        }
 #else
         Sleep(1);
 #endif
@@ -236,13 +268,17 @@ static DWORD WINAPI frame_clock(LPVOID)
              * after the drain races the guest's next-frame writes and shows a
              * mixed one. */
             if (rsx_ok && cellGcm_take_flip_pending()) {
+                g_fifo_where = 3;
                 present_guest_frame();
                 last_flip = cellGcm_flip_request_count();
             }
             /* Drain the FIFO every tick. This is what writes the RSX sync-fence
              * labels the game's per-frame logic blocks on, so it has to keep
              * advancing at 60 Hz even while present() throttles. */
-            if (rsx_ok) cellGcm_rsx_process_fifo();
+            if (rsx_ok) {
+                g_fifo_where = 2;
+                cellGcm_rsx_process_fifo();
+            }
 #ifdef _WIN32
             next_qpc += tick_step;       /* exact 60.00 Hz */
 #else
@@ -251,7 +287,11 @@ static DWORD WINAPI frame_clock(LPVOID)
             fired++;
         }
 #ifdef _WIN32
-        if (fired >= 240) next_qpc = qpc_now.QuadPart;   /* fell too far behind -- resync */
+        if (fired >= 4) {
+            QueryPerformanceCounter(&qpc_now);
+            if (qpc_now.QuadPart > next_qpc)
+                next_qpc = qpc_now.QuadPart; /* resync cleanly after a loading/capture stall */
+        }
 #else
         if (fired >= 240) next_tick = now;               /* fell too far behind -- resync */
 #endif
@@ -259,28 +299,36 @@ static DWORD WINAPI frame_clock(LPVOID)
         /* Drain at the outer cadence too, not only on the 16 ms tick: titles
          * fence every render pass on a label the drain writes, and one wave of
          * those at 16 ms apiece paces the guest into single-figure frame rates.
-         * The real RSX writes them in microseconds. */
+         * Loop across flip boundaries so post-flip fences drain immediately. */
         if (rsx_ok) {
-            if (cellGcm_take_flip_pending()) {
-                present_guest_frame();
-                last_flip = cellGcm_flip_request_count();
-            }
-            cellGcm_rsx_process_fifo();
+            for (int pass = 0; pass < 8; pass++) {
+                if (cellGcm_take_flip_pending()) {
+                    g_fifo_where = 3;
+                    present_guest_frame();
+                    last_flip = cellGcm_flip_request_count();
+                }
+                g_fifo_where = 2;
+                cellGcm_rsx_process_fifo();
 
+                int fp = cellGcm_take_flip_pending();
+                unsigned fc = cellGcm_flip_request_count();
+                if (fp || fc != last_flip) {
+                    g_fifo_where = 3;
+                    present_guest_frame();
+                    last_flip = fc;
+                } else if (fc == 0 && pass == 0) {
+                    g_fifo_where = 3;
+                    rsx_backend_present();
+                }
+                if (!cellGcm_fifo_has_unblocked_work()) break;
+            }
+            g_fifo_where = 4;
             if (rsx_backend_pump() != 0) {
                 rsx_ok = 0;              /* window closed */
+                g_fifo_where = 0;
                 continue;
             }
-            /* Present on a guest flip. A present on a fixed clock can catch the
-             * drain mid-frame and flash a partial one. Before the first flip
-             * present freely, so the window is not blank during boot. */
-            unsigned fc = cellGcm_flip_request_count();
-            if (fc != last_flip) {
-                present_guest_frame();
-                last_flip = fc;
-            } else if (fc == 0) {
-                rsx_backend_present();
-            }
+            g_fifo_where = 0;
         }
     }
     return 0;
@@ -422,12 +470,30 @@ int main(int argc, char** argv)
         _putenv("CULL_VP_SCALE=0");
     if (!getenv("GCM_REF_GAP_US"))
         _putenv("GCM_REF_GAP_US=10");
+    if (!getenv("GCM_INDEX_SETUP"))
+        _putenv("GCM_INDEX_SETUP=1");
+    if (!getenv("GCM_STATE_PACKET"))
+        _putenv("GCM_STATE_PACKET=1");
+    if (!getenv("GCM_STATE_PACKET2"))
+        _putenv("GCM_STATE_PACKET2=1");
+    if (!getenv("TC_VEC"))
+        _putenv("TC_VEC=1");
+    if (!getenv("SPU_INTERP_UNLIFTED"))
+        _putenv("SPU_INTERP_UNLIFTED=1");
+    if (!getenv("PAD_KBM"))
+        _putenv("PAD_KBM=0");
     if (!getenv("PS3_TITLE"))
         _putenv("PS3_TITLE=Cars: Race-O-Rama");
-    if (const char* vs = getenv("RAMAPORT_VSYNC"); vs && !getenv("PRESENT_VSYNC")) {
-        _putenv((*vs == '1') ? "PRESENT_VSYNC=1" : "PRESENT_VSYNC=0");
+    if (const char* vs = getenv("RAMAPORT_VSYNC")) {
+        /* Flip-model DXGI swapchain with sync interval 0 (no ALLOW_TEARING) is already
+         * 100% tear-free via DWM without blocking the D3D12 replay thread on a competing
+         * 60 Hz clock against frame_clock's QPC VBlank timer. */
+        if (!getenv("PRESENT_VSYNC"))
+            _putenv("PRESENT_VSYNC=0");
+        if (!getenv("PRESENT_TEARING"))
+            _putenv((*vs == '0') ? "PRESENT_TEARING=1" : "PRESENT_TEARING=0");
     }
-    if (const char* rw = getenv("RAMAPORT_WIDTH"); rw && !getenv("RES_SCALE") && !getenv("HEADLESS")) {
+    if (const char* rw = getenv("RAMAPORT_WIDTH"); rw && !getenv("RES_SCALE")) {
         int w = atoi(rw);
         if (w >= 3840)      _putenv("RES_SCALE=3.0");
         else if (w >= 2560) _putenv("RES_SCALE=2.0");

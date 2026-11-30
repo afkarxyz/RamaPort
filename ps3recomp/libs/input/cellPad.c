@@ -776,32 +776,139 @@ static void pad_shutdown_backend(void)
 #endif /* PAD_BACKEND_XINPUT */
 
 #if defined(PS3RECOMP_SDL3) && PAD_BACKEND_XINPUT
-/* PlayStation / Steam controllers (pad_sdl3.c) take the host ports XInput left empty, in connection order.
- * s_sdl_slot[port] = their pad_sdl3 index, for rumble (-1 = not an SDL pad). */
+/* PlayStation / Steam controllers (pad_sdl3.c) merge onto Port 0 when Port 1 is unconfigured (1P / menus) so an
+ * idle XInput controller on XInput[0] never blocks a connected DualSense / DualShock 4, while preserving separate
+ * ports when Port 1 is enabled for multiplayer. s_sdl_slot[port] = pad_sdl3 index for rumble (-1 = XInput). */
 static int s_sdl_slot[PAD_MAX_HOST_PORTS] = { -1, -1, -1, -1 };
+static int s_port0_sdl_slot = -1;
+
+static int pad_stick_dist_u8(u8 x, u8 y)
+{
+    int dx = (int)x - 128; if (dx < 0) dx = -dx;
+    int dy = (int)y - 128; if (dy < 0) dy = -dy;
+    return dx > dy ? dx : dy;
+}
+
+static int pad_sdl_active(const PadSdlPad* p)
+{
+    return p->buttons != 0 || p->l2 > 30 || p->r2 > 30 ||
+           pad_stick_dist_u8(p->lx, p->ly) > 20 || pad_stick_dist_u8(p->rx, p->ry) > 20;
+}
+
+static int pad_host_active(const PadHostState* h)
+{
+    return h->connected && (h->buttons != 0 || h->trigger_l2 > 30 || h->trigger_r2 > 30 ||
+           pad_stick_dist_u8(h->analog_lx, h->analog_ly) > 20 ||
+           pad_stick_dist_u8(h->analog_rx, h->analog_ry) > 20);
+}
+
+static void pad_assign_from_sdl(PadHostState* h, const PadSdlPad* p)
+{
+    const u16 b = p->buttons;
+    h->connected = 1; h->buttons = b;
+    h->analog_lx = p->lx; h->analog_ly = p->ly; h->analog_rx = p->rx; h->analog_ry = p->ry;
+    h->trigger_l2 = p->l2; h->trigger_r2 = p->r2;
+    h->press_up = (b & CELL_PAD_CTRL_UP) ? 255 : 0;             h->press_down = (b & CELL_PAD_CTRL_DOWN) ? 255 : 0;
+    h->press_left = (b & CELL_PAD_CTRL_LEFT) ? 255 : 0;         h->press_right = (b & CELL_PAD_CTRL_RIGHT) ? 255 : 0;
+    h->press_triangle = (b & CELL_PAD_CTRL_TRIANGLE) ? 255 : 0; h->press_circle = (b & CELL_PAD_CTRL_CIRCLE) ? 255 : 0;
+    h->press_cross = (b & CELL_PAD_CTRL_CROSS) ? 255 : 0;       h->press_square = (b & CELL_PAD_CTRL_SQUARE) ? 255 : 0;
+    h->press_l1 = (b & CELL_PAD_CTRL_L1) ? 255 : 0;             h->press_r1 = (b & CELL_PAD_CTRL_R1) ? 255 : 0;
+}
+
+static void pad_merge_into_host(PadHostState* h, const PadSdlPad* p)
+{
+    if (!h->connected) {
+        pad_assign_from_sdl(h, p);
+        return;
+    }
+    const u16 b = (u16)(h->buttons | p->buttons);
+    h->buttons = b;
+    if (pad_stick_dist_u8(p->lx, p->ly) > pad_stick_dist_u8(h->analog_lx, h->analog_ly)) {
+        h->analog_lx = p->lx;
+        h->analog_ly = p->ly;
+    }
+    if (pad_stick_dist_u8(p->rx, p->ry) > pad_stick_dist_u8(h->analog_rx, h->analog_ry)) {
+        h->analog_rx = p->rx;
+        h->analog_ry = p->ry;
+    }
+    if (p->l2 > h->trigger_l2) h->trigger_l2 = p->l2;
+    if (p->r2 > h->trigger_r2) h->trigger_r2 = p->r2;
+    if (b & CELL_PAD_CTRL_UP)       h->press_up = 255;
+    if (b & CELL_PAD_CTRL_DOWN)     h->press_down = 255;
+    if (b & CELL_PAD_CTRL_LEFT)     h->press_left = 255;
+    if (b & CELL_PAD_CTRL_RIGHT)    h->press_right = 255;
+    if (b & CELL_PAD_CTRL_TRIANGLE) h->press_triangle = 255;
+    if (b & CELL_PAD_CTRL_CIRCLE)   h->press_circle = 255;
+    if (b & CELL_PAD_CTRL_CROSS)    h->press_cross = 255;
+    if (b & CELL_PAD_CTRL_SQUARE)   h->press_square = 255;
+    if (b & CELL_PAD_CTRL_L1)       h->press_l1 = 255;
+    if (b & CELL_PAD_CTRL_R1)       h->press_r1 = 255;
+}
+
 static void pad_merge_sdl3(void)
 {
+    static int s_merge_cfg = -1;
+    if (s_merge_cfg < 0) {
+        const char* e = getenv("PAD_MERGE_PORT0");
+        s_merge_cfg = (!e || !*e) ? 2 : (*e == '0' ? 0 : 1);   /* 2 = auto (when port 1 unconfigured), 1 = always, 0 = off */
+    }
     PadSdlPad sp[PAD_MAX_HOST_PORTS];
     const int ns = pad_sdl3_get(sp, PAD_MAX_HOST_PORTS);
-    int k = 0;
-    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
-        s_sdl_slot[i] = -1;
-        if (s_host_state[i].connected || k >= ns) continue;
+    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) s_sdl_slot[i] = -1;
+    if (ns <= 0) {
+        s_port0_sdl_slot = -1;
+        return;
+    }
+    if (s_port0_sdl_slot >= ns) s_port0_sdl_slot = -1;
+
+    const int xi0_conn = s_host_state[0].connected;
+    if (xi0_conn && pad_host_active(&s_host_state[0])) s_port0_sdl_slot = -1;
+    for (int k = 0; k < ns; k++) {
         const PadSdlPad* p = &sp[k];
-        PadHostState* h = &s_host_state[i];
-        const u16 b = p->buttons;
-        h->connected = 1; h->buttons = b;
-        h->analog_lx = p->lx; h->analog_ly = p->ly; h->analog_rx = p->rx; h->analog_ry = p->ry;
-        h->trigger_l2 = p->l2; h->trigger_r2 = p->r2;
-        h->press_up = (b & CELL_PAD_CTRL_UP) ? 255 : 0;             h->press_down = (b & CELL_PAD_CTRL_DOWN) ? 255 : 0;
-        h->press_left = (b & CELL_PAD_CTRL_LEFT) ? 255 : 0;         h->press_right = (b & CELL_PAD_CTRL_RIGHT) ? 255 : 0;
-        h->press_triangle = (b & CELL_PAD_CTRL_TRIANGLE) ? 255 : 0; h->press_circle = (b & CELL_PAD_CTRL_CIRCLE) ? 255 : 0;
-        h->press_cross = (b & CELL_PAD_CTRL_CROSS) ? 255 : 0;       h->press_square = (b & CELL_PAD_CTRL_SQUARE) ? 255 : 0;
-        h->press_l1 = (b & CELL_PAD_CTRL_L1) ? 255 : 0;             h->press_r1 = (b & CELL_PAD_CTRL_R1) ? 255 : 0;
-        /* controller activity -> controller prompts (sticks past ~37 %, like the XInput path) */
-        const int moved = p->lx < 80 || p->lx > 176 || p->ly < 80 || p->ly > 176 || p->rx < 80 || p->rx > 176 || p->ry < 80 || p->ry > 176;
-        if (b || moved) pad_note_device(0);
+        const int moved = p->lx < 80 || p->lx > 176 || p->ly < 80 || p->ly > 176 ||
+                          p->rx < 80 || p->rx > 176 || p->ry < 80 || p->ry > 176;
+        if (p->buttons || moved) pad_note_device(0);
         else if (g_input_kbm < 0) pad_note_device(0);
+        if (pad_sdl_active(p)) s_port0_sdl_slot = k;
+    }
+
+    const int merge_port0 = (s_merge_cfg == 1) || (s_merge_cfg == 2 && s_port_setting[1] == 0);
+    if (merge_port0) {
+        for (int k = 0; k < ns; k++) pad_merge_into_host(&s_host_state[0], &sp[k]);
+        if (!xi0_conn) s_sdl_slot[0] = (s_port0_sdl_slot >= 0) ? s_port0_sdl_slot : 0;
+        else           s_sdl_slot[0] = s_port0_sdl_slot;   /* >= 0 routes Port 0 rumble to active DualSense, -1 to XInput */
+
+        /* Still expose extra SDL controllers on empty ports 1..3 so multiplayer lobby detection sees them. */
+        int start_k = xi0_conn ? 0 : 1;
+        for (int i = 1, k = start_k; i < PAD_MAX_HOST_PORTS && k < ns; i++) {
+            if (s_host_state[i].connected) continue;
+            pad_assign_from_sdl(&s_host_state[i], &sp[k]);
+            s_sdl_slot[i] = k++;
+        }
+        return;
+    }
+
+    /* Multiplayer (Port 1 configured): if Player 1 was using an SDL3 pad while XInput[0] sat connected,
+     * keep that SDL3 pad on Port 0 and shift XInput[0] to the first free port as Player 2. */
+    int skip_k = -1;
+    if (xi0_conn && s_port0_sdl_slot >= 0 && s_port0_sdl_slot < ns) {
+        PadHostState xi0_saved = s_host_state[0];
+        pad_assign_from_sdl(&s_host_state[0], &sp[s_port0_sdl_slot]);
+        s_sdl_slot[0] = s_port0_sdl_slot;
+        skip_k = s_port0_sdl_slot;
+        for (int i = 1; i < PAD_MAX_HOST_PORTS; i++) {
+            if (!s_host_state[i].connected) {
+                s_host_state[i] = xi0_saved;
+                s_sdl_slot[i] = -1;
+                break;
+            }
+        }
+    }
+    for (int i = 0, k = 0; i < PAD_MAX_HOST_PORTS && k < ns; i++) {
+        if (s_host_state[i].connected) continue;
+        while (k < ns && k == skip_k) k++;
+        if (k >= ns) break;
+        pad_assign_from_sdl(&s_host_state[i], &sp[k]);
         s_sdl_slot[i] = k++;
     }
 }
@@ -1818,7 +1925,7 @@ skip_inject: ;
             { CELL_PAD_BTN_OFFSET_DIGITAL2, 0x01, CELL_PAD_BTN_OFFSET_PRESS_L2 },
             { CELL_PAD_BTN_OFFSET_DIGITAL2, 0x02, CELL_PAD_BTN_OFFSET_PRESS_R2 } };
         for (unsigned k = 0; k < sizeof pm / sizeof pm[0]; k++)
-            if ((data->button[pm[k].word] & pm[k].bit) && data->button[pm[k].off] < 255)
+            if ((data->button[pm[k].word] & pm[k].bit) && data->button[pm[k].off] == 0)
                 data->button[pm[k].off] = 255;
     }
 

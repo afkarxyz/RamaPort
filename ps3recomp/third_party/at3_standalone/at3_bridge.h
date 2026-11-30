@@ -12,6 +12,13 @@ void  at3p_flush(void* dec);
  * consumed or < 0 on error; *samples gets the per-channel count. */
 int   at3p_decode(void* dec, float* left, float* right, int* samples,
                   const uint8_t* frame, int frame_bytes);
+
+/* Plain ATRAC3 (1024 samples/frame, 96/152/192 bytes per channel) for MultiStream (.msf). */
+void* at3_open(int channels, int block_align, int joint_stereo);
+void  at3_close(void* dec);
+void  at3_flush(void* dec);
+int   at3_decode(void* dec, float* left, float* right, int* samples,
+                 const uint8_t* frame, int frame_bytes);
 #ifdef __cplusplus
 }
 #endif

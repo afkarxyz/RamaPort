@@ -73,6 +73,10 @@ message(STATUS "Lifted sources:  ${RECOMP_SOURCE_COUNT} file(s)")
 # imported one arrives without SDL2, pthreads, the Metal frameworks or the
 # Winsock/XInput imports -- the link then fails on every platform for a
 # different reason. add_subdirectory hands all of that over with the target.
+# Require SDL3 on Windows when the bundled sdl3/ folder is present so DualSense / DualShock 4 support is never silently dropped.
+if(WIN32 AND EXISTS "${PS3RECOMP_DIR}/../sdl3/include/SDL3/SDL_gamepad.h")
+    set(PORT_REQUIRE_SDL3 ON CACHE BOOL "Require SDL3 PlayStation / Steam gamepad support" FORCE)
+endif()
 add_subdirectory("${PS3RECOMP_DIR}" "${CMAKE_BINARY_DIR}/ps3recomp_sdk"
                  EXCLUDE_FROM_ALL)
 

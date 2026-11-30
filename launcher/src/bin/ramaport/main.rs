@@ -2,6 +2,7 @@
 
 mod astryx;
 mod icons;
+mod iso;
 
 use std::cell::RefCell;
 use std::fs;
@@ -114,6 +115,7 @@ struct App {
     error: bool,
     child: Arc<Mutex<Option<Child>>>,
     playing: bool,
+    preparing: bool,
     stopping: bool,
 }
 
@@ -128,7 +130,7 @@ impl App {
             let _ = settings.save(&settings_path);
         }
         let source_edit = TextEdit::new(&settings.game_dir);
-        let ready = is_valid_game_dir(Path::new(&settings.game_dir));
+        let ready = is_valid_source(Path::new(&settings.game_dir));
         Self {
             handle,
             window,
@@ -143,11 +145,12 @@ impl App {
             status: if ready {
                 "Ready to Play".to_owned()
             } else {
-                "Select Cars: Race-O-Rama (BLUS30319) game folder".to_owned()
+                "Select Cars: Race-O-Rama (BLUS30319) ISO or game folder".to_owned()
             },
             error: false,
             child: Arc::new(Mutex::new(None)),
             playing: false,
+            preparing: false,
             stopping: false,
         }
     }
@@ -161,21 +164,45 @@ impl App {
         let Some(cache) = self.cache.clone() else {
             return;
         };
-        let game = PathBuf::from(self.settings.game_dir.trim());
-        let ps3_game = if game.join("PS3_GAME").is_dir() {
-            game.join("PS3_GAME")
+        let src = PathBuf::from(self.settings.game_dir.trim());
+        let (cover_bytes, icon_bytes) = if is_iso_file(&src) {
+            (
+                iso::read_file(&src, "PS3_GAME/PIC1.PNG").ok(),
+                iso::read_file(&src, "PS3_GAME/ICON0.PNG").ok(),
+            )
         } else {
-            game
+            let ps3_game = if src.join("PS3_GAME").is_dir() {
+                src.join("PS3_GAME")
+            } else {
+                src
+            };
+            (
+                fs::read(ps3_game.join("PIC1.PNG")).ok(),
+                fs::read(ps3_game.join("ICON0.PNG")).ok(),
+            )
         };
-        if let Ok(bytes) = fs::read(ps3_game.join("PIC1.PNG")) {
-            self.cover = Some(cache.load(bytes));
-        } else {
-            self.cover = None;
-        }
-        if let Ok(bytes) = fs::read(ps3_game.join("ICON0.PNG")) {
-            self.icon = Some(cache.load(bytes));
-        } else {
-            self.icon = None;
+        self.cover = cover_bytes.map(|b| cache.load(b));
+        self.icon = icon_bytes.map(|b| cache.load(b));
+    }
+
+    fn pick_iso(&mut self) {
+        if let Some(file) = rfd::FileDialog::new()
+            .set_title("Select Cars: Race-O-Rama (BLUS30319) PS3 ISO")
+            .add_filter("PS3 Disc Image (*.iso)", &["iso"])
+            .pick_file()
+        {
+            let s = file.to_string_lossy().into_owned();
+            self.settings.game_dir = s.clone();
+            self.source_edit = TextEdit::new(&s);
+            let _ = self.settings.save(&self.settings_path);
+            self.reload_artwork();
+            if iso::is_valid_ps3_iso(&file) {
+                self.status = "Ready to Play (ISO)".to_owned();
+                self.error = false;
+            } else {
+                self.status = "Selected ISO is not a decrypted PS3 disc image".to_owned();
+                self.error = true;
+            }
         }
     }
 
@@ -201,22 +228,56 @@ impl App {
     }
 
     fn launch_game(&mut self) {
-        if self.playing {
+        if self.playing || self.preparing {
             return;
         }
         self.settings.game_dir = self.source_edit.text.trim().to_owned();
         let _ = self.settings.save(&self.settings_path);
-        let game_dir = PathBuf::from(&self.settings.game_dir);
-        let Some((vfs_root, eboot_elf)) = resolve_game_paths(&game_dir) else {
-            self.status = "Missing PS3_GAME/USRDIR/EBOOT.elf — select your game folder".to_owned();
-            self.error = true;
-            return;
-        };
+        let src = PathBuf::from(&self.settings.game_dir);
         let Some(game_exe) = find_game_exe() else {
             self.status = "RamaPortGame.exe not found next to RamaPort.exe".to_owned();
             self.error = true;
             return;
         };
+        if is_iso_file(&src) {
+            if !iso::is_valid_ps3_iso(&src) {
+                self.status = "Selected ISO is not a decrypted PS3 disc image".to_owned();
+                self.error = true;
+                return;
+            }
+            let cache_dir = iso_cache_dir();
+            if let Some((vfs_root, eboot_elf)) = resolve_game_paths(&cache_dir) {
+                self.spawn_game(game_exe, vfs_root, eboot_elf);
+                return;
+            }
+            self.preparing = true;
+            self.error = false;
+            self.status = "Preparing ISO (first-time extract)…".to_owned();
+            let handle = self.handle.clone();
+            thread::spawn(move || {
+                let res = prepare_iso_cache(&src, &cache_dir);
+                handle.update(move |app, _| {
+                    app.preparing = false;
+                    match res {
+                        Ok((vfs_root, eboot_elf)) => app.spawn_game(game_exe, vfs_root, eboot_elf),
+                        Err(err) => {
+                            app.status = err;
+                            app.error = true;
+                        }
+                    }
+                });
+            });
+            return;
+        }
+        let Some((vfs_root, eboot_elf)) = resolve_game_paths(&src) else {
+            self.status = "Select a PS3 ISO or folder containing PS3_GAME/USRDIR/EBOOT.elf".to_owned();
+            self.error = true;
+            return;
+        };
+        self.spawn_game(game_exe, vfs_root, eboot_elf);
+    }
+
+    fn spawn_game(&mut self, game_exe: PathBuf, vfs_root: PathBuf, eboot_elf: PathBuf) {
         let (w, h) = self
             .settings
             .size
@@ -328,6 +389,60 @@ fn resolve_game_paths(base: &Path) -> Option<(PathBuf, PathBuf)> {
         return Some((root, inner));
     }
     None
+}
+
+fn is_iso_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("iso"))
+}
+
+fn is_valid_source(path: &Path) -> bool {
+    if is_iso_file(path) {
+        iso::is_valid_ps3_iso(path)
+    } else {
+        is_valid_game_dir(path)
+    }
+}
+
+fn iso_cache_dir() -> PathBuf {
+    profile_dir().join("iso_cache").join("BLUS30319")
+}
+
+fn find_rpcs3_exe() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let candidates = [
+        exe_dir.join("tools\\rpcs3\\rpcs3.exe"),
+        exe_dir.join("..\\..\\..\\out\\tools\\rpcs3\\rpcs3.exe"),
+        PathBuf::from(r"H:\Dev\RamaPort\out\tools\rpcs3\rpcs3.exe"),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn prepare_iso_cache(iso_path: &Path, cache_dir: &Path) -> Result<(PathBuf, PathBuf), String> {
+    iso::extract_ps3_game(iso_path, cache_dir)
+        .map_err(|e| format!("Failed to extract ISO: {e}"))?;
+    let eboot_bin = cache_dir.join("PS3_GAME").join("USRDIR").join("EBOOT.BIN");
+    let eboot_elf = cache_dir.join("PS3_GAME").join("USRDIR").join("EBOOT.elf");
+    if !eboot_elf.is_file() {
+        let Some(rpcs3) = find_rpcs3_exe() else {
+            return Err("EBOOT.BIN needs decryption (rpcs3.exe not found)".to_owned());
+        };
+        let mut cmd = Command::new(&rpcs3);
+        cmd.args(["--headless", "--decrypt"]).arg(&eboot_bin);
+        if let Some(wd) = rpcs3.parent() {
+            cmd.current_dir(wd);
+        }
+        let st = cmd
+            .status()
+            .map_err(|e| format!("Failed to run rpcs3 --decrypt: {e}"))?;
+        if !st.success() || !eboot_elf.is_file() {
+            return Err("Could not decrypt EBOOT.BIN from ISO".to_owned());
+        }
+    }
+    Ok((cache_dir.to_path_buf(), eboot_elf))
 }
 
 fn is_valid_game_dir(base: &Path) -> bool {
@@ -499,18 +614,32 @@ fn view(app: &App, _: &mut Cx<App>) -> El {
                     )
                     .child(muted(
                         &kit,
-                        "Select your extracted PS3 game folder containing PS3_GAME/USRDIR/EBOOT.elf.",
+                        "Select your decrypted PS3 ISO or extracted folder containing PS3_GAME.",
                     ))
-                    .child(astryx::button(
-                        &kit,
-                        "pick-game",
-                        "Choose Game Folder…",
-                        Some(&icons::FOLDER),
-                        Variant::Primary,
-                        Size::Regular,
-                        false,
-                        Some(Box::new(|app: &mut App, _| app.pick_folder())),
-                    ))
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .child(astryx::button(
+                                &kit,
+                                "pick-iso",
+                                "Choose ISO…",
+                                Some(&icons::PACKAGE),
+                                Variant::Primary,
+                                Size::Regular,
+                                false,
+                                Some(Box::new(|app: &mut App, _| app.pick_iso())),
+                            ))
+                            .child(astryx::button(
+                                &kit,
+                                "pick-game",
+                                "Choose Folder…",
+                                Some(&icons::FOLDER),
+                                Variant::Secondary,
+                                Size::Regular,
+                                false,
+                                Some(Box::new(|app: &mut App, _| app.pick_folder())),
+                            )),
+                    )
             }
         }
         Page::Settings => {
@@ -663,7 +792,7 @@ fn view(app: &App, _: &mut Cx<App>) -> El {
                         .padding(12.0)
                         .fill(kit.c.layer_01)
                         .radius(kit.radius.md)
-                        .child(medium(&kit, "Game Folder (BLUS30319)"))
+                        .child(medium(&kit, "Game Source (ISO or Folder — BLUS30319)"))
                         .child(
                             row()
                                 .w_full()
@@ -674,9 +803,9 @@ fn view(app: &App, _: &mut Cx<App>) -> El {
                                         &kit,
                                         "game-dir",
                                         &app.source_edit,
-                                        "Game Folder",
-                                        "Folder containing PS3_GAME",
-                                        playing,
+                                        "Game Source",
+                                        "PS3 ISO file or folder containing PS3_GAME",
+                                        playing || app.preparing,
                                         |app: &mut App| &mut app.source_edit,
                                         |_, _| {},
                                     )
@@ -685,12 +814,22 @@ fn view(app: &App, _: &mut Cx<App>) -> El {
                                 )
                                 .child(astryx::button(
                                     &kit,
+                                    "browse-iso",
+                                    "ISO…",
+                                    Some(&icons::PACKAGE),
+                                    Variant::Secondary,
+                                    Size::Regular,
+                                    playing || app.preparing,
+                                    Some(Box::new(|app: &mut App, _| app.pick_iso())),
+                                ))
+                                .child(astryx::button(
+                                    &kit,
                                     "browse-dir",
-                                    "Browse…",
+                                    "Folder…",
                                     Some(&icons::FOLDER),
                                     Variant::Secondary,
                                     Size::Regular,
-                                    playing,
+                                    playing || app.preparing,
                                     Some(Box::new(|app: &mut App, _| app.pick_folder())),
                                 )),
                         ),

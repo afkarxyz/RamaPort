@@ -17,6 +17,7 @@ icon!(CLOSE, "x.svg");
 icon!(FLAG, "flag.svg");
 icon!(FOLDER, "folder-open.svg");
 icon!(MINIMIZE, "minus.svg");
+icon!(PACKAGE, "package.svg");
 icon!(PLAY, "play.svg");
 icon!(RESET, "rotate-ccw.svg");
 icon!(SAVE, "save.svg");

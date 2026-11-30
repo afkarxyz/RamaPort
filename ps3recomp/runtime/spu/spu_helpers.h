@@ -280,9 +280,14 @@ static inline u128 spu_fi(u128 a, u128 b) {
         uint32_t base_bits = rb & 0xFFFFFC00u;
         float base; memcpy(&base, &base_bits, sizeof base);
         uint32_t step_frac = rb & 0x3FFu;
-        float step = ldexpf((float)step_frac, (int)exp - 127 - 13);
+        /* exp-140 is in [-140,115]. The power of two and its product
+         * with a ten-bit integer are exactly representable in double. */
+        uint64_t scale_bits = (uint64_t)(1023 + (int)exp - 140) << 52;
+        double scale;
+        memcpy(&scale, &scale_bits, sizeof scale);
+        float step = (float)((double)step_frac * scale);
         if (base < 0.0f) step = -step;
-        float y = ldexpf((float)(ra & 0x7FFFFu), -19);
+        float y = ((float)(ra & 0x7FFFFu) * 0x1p-19f);
         r._f32[i] = base - step * y;
     }
     return r;

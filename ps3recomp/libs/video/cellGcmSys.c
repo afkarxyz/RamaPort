@@ -111,6 +111,8 @@ static u32 s_current_display_buffer_id = 0;
  * presenting on a raw flip-count change raced the drain and showed empty or
  * mixed batches (wave: black flashes, layout flicker). */
 static volatile int s_flip_pending = 0;
+static u32 s_prepared_flip_mask;
+static int s_fifo_prepare_flips;
 /* A flip _cellGcmSetFlipCommand queued in the FIFO: | bufferId, bit 8 = ours. */
 #define GCM_FLIP_MARKER 0xFEAD0100u
 #define GCM_FLIP_NOTE 0xFEAE0100u     /* v62: see gcm_flip_note_into_fifo */
@@ -121,9 +123,7 @@ volatile u32 g_gcm_fifo_flip_off = 0;
 
 int cellGcm_take_flip_pending(void)
 {
-    int v = s_flip_pending;
-    s_flip_pending = 0;
-    return v;
+    return __atomic_exchange_n(&s_flip_pending, 0, __ATOMIC_ACQ_REL);
 }
 
 
@@ -450,6 +450,8 @@ s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
     memset(s_io_address_table, 0xFF, sizeof(s_io_address_table));
     memset(s_ea_address_table, 0xFF, sizeof(s_ea_address_table));
     s_current_display_buffer_id = 0;
+    s_prepared_flip_mask = 0;
+    s_fifo_prepare_flips = 0;
     s_flip_handler = NULL;
     s_vblank_handler = NULL;
     s_user_handler = NULL;
@@ -523,6 +525,8 @@ u32 cellGcmSetupContext(u32 ctx_out_addr, u32 cmdSize, u32 ioSize, u32 ioAddress
     const char* fragments = getenv("GCM_FIFO_FRAGMENTS");
     s_default_fragments = fragments && *fragments == '1' ? cmdSize / GCM_FRAGMENT_SIZE : 0;
     if (s_default_fragments < 2) s_default_fragments = 0;
+    const char* ordered = getenv("GCM_PREPARE_FIFO");
+    s_fifo_prepare_flips = s_default_fragments && ordered && *ordered == '1';
     u32 first = cmdbuf + (s_default_fragments ? GCM_FIRST_RESERVED : 0);
     u32 end = cmdbuf + (s_default_fragments ? GCM_FRAGMENT_SIZE - 4 : cmdSize);
     if (s_default_fragments && gwrite32) {
@@ -1216,12 +1220,11 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
  * and halved the frame rate). Call AFTER draining. */
 int cellGcm_take_flip_pending_synced(void)
 {
-    if (!s_flip_pending) return 0;
+    if (!__atomic_load_n(&s_flip_pending, __ATOMIC_ACQUIRE)) return 0;
     u32 put = vm_read32(GCM_CONTROL_GUEST_ADDR + 0);
     u32 get = vm_read32(GCM_CONTROL_GUEST_ADDR + 4);
     if (get != put) return 0;   /* frame not fully drained yet */
-    s_flip_pending = 0;
-    return 1;
+    return __atomic_exchange_n(&s_flip_pending, 0, __ATOMIC_ACQ_REL);
 }
 
 /* ---- fence (SET_REFERENCE) observability ---------------------------------
@@ -1780,6 +1783,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
             s_v243c_put = put;
         }
     }
+    static int record_commands = -1;
+    if (record_commands < 0) record_commands = getenv("GCM_RECDBG") != NULL;
     static int s_draindbg = -1; if (s_draindbg < 0) s_draindbg = getenv("GCM_DRAINDBG") ? 1 : 0;   /* v180: cached */
     if (s_draindbg) {
         static int n = 0;
@@ -1864,9 +1869,11 @@ static void gcm_rsx_process_fifo_unlocked(void)
          * ring the title is writing. A park in another region is where the
          * walker gave up, not how far it got through the ring. */
         if (s_fifo_getoff < put) s_last_ring_off = s_fifo_getoff + 4;
-        s_tr_off[s_tr_i % GCM_TRACE_N] = s_fifo_getoff;
-        s_tr_w[s_tr_i % GCM_TRACE_N] = w;
-        s_tr_i++;
+        if (record_commands) {
+            s_tr_off[s_tr_i % GCM_TRACE_N] = s_fifo_getoff;
+            s_tr_w[s_tr_i % GCM_TRACE_N] = w;
+            s_tr_i++;
+        }
         u32 type = w >> 29;
 
         if ((w & 0xFFFFFF00u) == GCM_FLIP_NOTE) {   /* v62: flip position marker (no-op for the RSX) */
@@ -1902,8 +1909,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
                  * guest-visible half of the request. */
                 s_current_display_buffer_id = w & 7u;
                 if (s_display_buffer_set[w & 7u]) g_gcm_fifo_flip_off = s_display_buffers[w & 7u].offset;   /* v62 */
-                s_flip_pending = 1;
                 s_flip_request_count++;
+                __atomic_store_n(&s_flip_pending, 1, __ATOMIC_RELEASE);
             } else {
                 cellGcmSetFlipCommand(w & 0xFFu);
             }
@@ -1916,7 +1923,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
              * "Command Buffer Overflow" forever. Past the threshold keep
              * draining -- the intermediate presents are frames we are too far
              * behind to show anyway. No-op for a title that is keeping up. */
-            if (put < s_fifo_getoff ||
+            if (s_fifo_prepare_flips || put < s_fifo_getoff ||
                 put - s_fifo_getoff < GCM_FIFO_CATCHUP_BYTES)
                 { why = "flip"; break; }
             continue;
@@ -3035,8 +3042,8 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
      * the drain does this half when it reaches it (see the 0xFEAD case). */
     if (!in_fifo) {
         s_current_display_buffer_id = bufferId;
-        s_flip_pending = 1;   /* ticker: present BEFORE the next drain */
         s_flip_request_count++;
+        __atomic_store_n(&s_flip_pending, 1, __ATOMIC_RELEASE);
     }
     /* Flip requested but not yet shown: a subsequent cellGcmSetWaitFlip blocks
      * until the present thread's cellGcmTickFlip marks it done (vsync). */
@@ -3137,7 +3144,23 @@ s32 cellGcmSetPrepareFlip(void* ctx, u32 bufferId)
         return CELL_GCM_ERROR_INVALID_VALUE;
 
     if (s_default_fragments) {
-        /* RamaPort submits this index with SetFlipImmediate after the flush. */
+        /* The guest flushes a reference and waits for it between Prepare and
+         * Immediate. Mark the batch here so the FIFO cannot replay draws for
+         * the next frame before the render thread takes this one. */
+        u32 ea = (u32)(uintptr_t)ctx;
+        if (s_fifo_prepare_flips && ea == s_gcm_context_ea && ea) {
+            u32 cur = vm_read32(ea + 8), end = vm_read32(ea + 4);
+            if (cur == end) {
+                cellGcm_fifo_recycle(ea);
+                cur = vm_read32(ea + 8);
+                end = vm_read32(ea + 4);
+            }
+            if (cur >= vm_read32(ea) && cur < end) {
+                vm_write32(cur, GCM_FLIP_MARKER | bufferId);
+                vm_write32(ea + 8, cur + 4);
+                __atomic_fetch_or(&s_prepared_flip_mask, 1u << bufferId, __ATOMIC_RELEASE);
+            }
+        }
         return (s32)bufferId;
     }
     printf("[cellGcmSys] SetPrepareFlip(bufferId=%u)\n", bufferId);
@@ -4063,7 +4086,14 @@ u32 cellGcmGetDefaultSegmentWordSize(void)
 /* Immediate flip — perform flip right now */
 s32 cellGcmSetFlipImmediate(u32 bufferId)
 {
-    if (s_default_fragments) return gcm_flip_request(bufferId, 0);
+    if (s_default_fragments) {
+        int queued = 0;
+        if (s_fifo_prepare_flips && bufferId < CELL_GCM_MAX_DISPLAY_BUFFER_NUM) {
+            u32 bit = 1u << bufferId;
+            queued = (__atomic_fetch_and(&s_prepared_flip_mask, ~bit, __ATOMIC_ACQ_REL) & bit) != 0;
+        }
+        return gcm_flip_request(bufferId, queued);
+    }
     return cellGcmSetFlipCommand(bufferId);
 }
 

@@ -1589,7 +1589,8 @@ s32 cellSpursSendSignal(CellSpursTaskset* taskset, CellSpursTaskId taskId)
      * waiter (spu_taskset_wait_signal) keys on the guest EA + taskId. */
     uint32_t taskset_ea = (uint32_t)(uintptr_t)taskset;
 
-    printf("[cellSpurs] SendSignal(taskset=0x%08X id=%u)\n", taskset_ea, taskId);
+    if (ps3_log_verbose())
+        printf("[cellSpurs] SendSignal(taskset=0x%08X id=%u)\n", taskset_ea, taskId);
 
     /* Deliver the signal for real: set the task's bit in the guest taskset's
      * SIGNALLED bitset and wake its blocked host thread. (Was a documented
@@ -5035,7 +5036,8 @@ s32 _cellSpursEventFlagInitialize(void* spurs, void* taskset,
 s32 _cellSpursSendSignal(void* taskset, u32 taskId)
 {
     uint32_t taskset_ea = (uint32_t)(uintptr_t)taskset;
-    printf("[cellSpurs] _SendSignal(taskset=0x%08X id=%u)\n", taskset_ea, taskId);
+    if (ps3_log_verbose())
+        printf("[cellSpurs] _SendSignal(taskset=0x%08X id=%u)\n", taskset_ea, taskId);
     /* Real delivery now that SPU tasks execute (comment was stale). */
     if (taskset_ea) spu_taskset_signal_task(taskset_ea, taskId);
     return CELL_OK;
@@ -5449,18 +5451,24 @@ static volatile LONG      s_jcmt_count;
 static volatile LONG      s_jcmt_next;
 static volatile LONG      s_jcmt_active;
 static volatile LONG      s_jcmt_gen;
+static int                s_jcmt_helpers_created;
+static int                s_jcmt_helpers_needed;
 
 static DWORD WINAPI jcmt_worker(LPVOID arg)
 {
     uint32_t spu_id = (uint32_t)(uintptr_t)arg;   /* 2..4 */
     g_spurs_tls_spu_id = spu_id;
+    extern void ps3_thread_prefer_pcores(const char*, int);
+    ps3_thread_prefer_pcores("SPURS geometry worker", THREAD_PRIORITY_NORMAL);
     LONG seen_gen = 0;
     for (;;) {
         AcquireSRWLockExclusive(&s_jcmt_lock);
         while (s_jcmt_gen == seen_gen)
             SleepConditionVariableSRW(&s_jcmt_work_cv, &s_jcmt_lock, INFINITE, 0);
         seen_gen = s_jcmt_gen;
+        int participate = (int)spu_id - 2 < s_jcmt_helpers_needed;
         ReleaseSRWLockExclusive(&s_jcmt_lock);
+        if (!participate) continue;
 
         LONG count = s_jcmt_count;
         u32 sdesc  = s_jcmt_size_desc;
@@ -5484,7 +5492,9 @@ static BOOL CALLBACK jcmt_init_once(PINIT_ONCE once, PVOID param, PVOID* ctx)
     (void)once; (void)param; (void)ctx;
     for (int i = 0; i < JCMT_HELPERS; i++) {
         HANDLE h = CreateThread(NULL, 2u << 20, jcmt_worker, (LPVOID)(uintptr_t)(i + 2), 0, NULL);
-        if (h) CloseHandle(h);
+        if (!h) break;
+        ++s_jcmt_helpers_created;
+        CloseHandle(h);
     }
     return TRUE;
 }
@@ -5634,9 +5644,10 @@ static void jc_execute(u32 entry_ea, u32* cur_pc_io, u32 jc_ea, u32 size_desc)
                     s_jcmt_base_idx  = jobs;
                     s_jcmt_count     = batch_n;
                     s_jcmt_next      = 0;
-                    s_jcmt_active    = JCMT_HELPERS + 1;
-
                     AcquireSRWLockExclusive(&s_jcmt_lock);
+                    s_jcmt_helpers_needed = batch_n - 1 < s_jcmt_helpers_created
+                                          ? batch_n - 1 : s_jcmt_helpers_created;
+                    s_jcmt_active = s_jcmt_helpers_needed + 1;
                     InterlockedIncrement(&s_jcmt_gen);
                     WakeAllConditionVariable(&s_jcmt_work_cv);
                     ReleaseSRWLockExclusive(&s_jcmt_lock);

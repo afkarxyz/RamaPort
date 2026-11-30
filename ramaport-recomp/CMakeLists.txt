@@ -136,6 +136,22 @@ set(SPU_SOURCES "")
 if(PORT_ENABLE_SPU)
     file(GLOB SPU_LIFTED CONFIGURE_DEPENDS "${SPU_DIR}/*/spu_recomp.c")
     if(SPU_LIFTED)
+        # Both the baseline TU and the register-cached TU must use the SPU lane
+        # assigned by jm2. Older private lifts carried a serial round-robin override.
+        set(geom_dir "${SPU_DIR}/cars3_job0_edgegeom")
+        set(geom_raw "${geom_dir}/spu_recomp.c")
+        set(geom_stage "${CMAKE_CURRENT_BINARY_DIR}/geometry_lift")
+        set(geom_input "${geom_stage}/edge/spu_recomp.c")
+        if(EXISTS "${geom_raw}")
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${geom_raw}")
+            file(READ "${geom_raw}" geom_code)
+            string(REGEX REPLACE "static unsigned next_lane;[ \t\r\n]+ctx->spu_id = 1 [+] [(]__atomic_fetch_add[(]&next_lane, 1u, __ATOMIC_RELAXED[)] & 3u[)];"
+                           "/* The job manager has already assigned ctx->spu_id. */" geom_code "${geom_code}")
+            file(GENERATE OUTPUT "${geom_input}" CONTENT "${geom_code}")
+            list(REMOVE_ITEM SPU_LIFTED "${geom_raw}")
+            list(APPEND SPU_LIFTED "${geom_input}")
+            configure_file("${geom_dir}/spu_recomp.h" "${geom_stage}/edge/spu_recomp.h" COPYONLY)
+        endif()
         list(LENGTH SPU_LIFTED SPU_IMAGE_COUNT)
         message(STATUS "Lifted SPU:      ${SPU_IMAGE_COUNT} image(s)")
         # The musttail indirect-branch fast path. Excluded from the runtime
@@ -163,6 +179,7 @@ set(WIN32_ICON_RC "")
 if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ramaport.rc")
     enable_language(RC)
     set(WIN32_ICON_RC "${CMAKE_CURRENT_SOURCE_DIR}/ramaport.rc")
+    set_property(SOURCE "${WIN32_ICON_RC}" APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/ramaport.ico")
 endif()
 
 add_executable(${PROJECT_NAME}
@@ -194,6 +211,36 @@ if(SPU_SOURCES)
             set_property(SOURCE ${SPU_SOURCES} APPEND PROPERTY COMPILE_OPTIONS -msse4.1)
         endif()
     endif()
+endif()
+
+# Dispatch the hot geometry image once per SPU job. The baseline build remains
+# usable on SSE4.1 hosts; AVX2/FMA hosts can inline fused vector operations.
+if(PORT_ENABLE_SPU AND CMAKE_C_COMPILER_ID MATCHES "Clang|GNU" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$"
+        AND EXISTS "${geom_dir}/spu_recomp.c" AND EXISTS "${SPU_DIR}/spu_workloads.c")
+    set(geom_entry cars3_job0_edgegeom_spu_func_00000000)
+    set(geom_register cars3_job0_edgegeom_spu_recomp_register)
+    set_property(SOURCE "${geom_input}" APPEND PROPERTY COMPILE_DEFINITIONS
+        "${geom_entry}=${geom_entry}_baseline" "${geom_register}=${geom_register}_baseline")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${geom_dir}/spu_recomp.h")
+    file(STRINGS "${geom_dir}/spu_recomp.h" geom_symbols REGEX "^void cars3_job0_edgegeom_spu_")
+    set(geom_src "")
+    foreach(decl IN LISTS geom_symbols)
+        string(REGEX MATCH "cars3_job0_edgegeom_spu_[A-Za-z0-9_]+" sym "${decl}")
+        string(APPEND geom_src "#define ${sym} ${sym}_avx2\n")
+    endforeach()
+    set(geom_fast "${CMAKE_CURRENT_BINARY_DIR}/edgegeom_avx2.c")
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    set(geom_cached "${geom_stage}/edge/spu_recomp_rc.c")
+    add_custom_command(OUTPUT "${geom_cached}"
+        COMMAND "${Python3_EXECUTABLE}" "${PS3RECOMP_DIR}/tools/spu_regcache.py" "${geom_stage}" --plain
+        DEPENDS "${geom_input}" "${PS3RECOMP_DIR}/tools/spu_regcache.py"
+        VERBATIM)
+    file(GENERATE OUTPUT "${geom_fast}" CONTENT "${geom_src}#include \"${geom_cached}\"\n")
+    # Keep the reference floating-point comparisons and FI rounding on this image.
+    set_source_files_properties("${geom_fast}" PROPERTIES COMPILE_DEFINITIONS "SPU_USE_DISPATCH_MT;SPU_HELPERS_V130_DISABLE"
+        COMPILE_OPTIONS "-O2;-mavx2;-mfma;-ffp-contract=off" OBJECT_DEPENDS "${geom_cached}"
+        INCLUDE_DIRECTORIES "${geom_dir}")
+    target_sources(${PROJECT_NAME} PRIVATE geometry_dispatch.c "${geom_fast}")
 endif()
 
 # app.rc carries the icon, the version block and the manifest, and needs a

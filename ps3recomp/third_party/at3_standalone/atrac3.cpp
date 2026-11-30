@@ -767,8 +767,22 @@ int atrac3_decode_frame(ATRAC3Context *ctx, float *out_data[2], int *nb_samples,
 }
 
 void atrac3_flush_buffers(ATRAC3Context *c) {
-	// There's no known correct way to do this, so let's just reset some stuff.
-	memset(c->temp_buf, 0, sizeof(c->temp_buf));
+    /* A reused voice starts with a fresh IMDCT overlap, gain envelope and QMF delays. */
+    memset(c->units, 0, c->channels * sizeof(*c->units));
+    memset(c->temp_buf, 0, sizeof(c->temp_buf));
+    /* init the joint-stereo decoding data */
+    c->weighting_delay[0] = 0;
+    c->weighting_delay[1] = 7;
+    c->weighting_delay[2] = 0;
+    c->weighting_delay[3] = 7;
+    c->weighting_delay[4] = 0;
+    c->weighting_delay[5] = 7;
+
+    for (int i = 0; i < 4; i++) {
+        c->matrix_coeff_index_prev[i] = 3;
+        c->matrix_coeff_index_now[i]  = 3;
+        c->matrix_coeff_index_next[i] = 3;
+    }
 }
 
 static void atrac3_init_static_data(void)
@@ -909,22 +923,13 @@ ATRAC3Context *atrac3_alloc(int channels, int *block_align, const uint8_t *extra
         return nullptr;
     }
 
-    /* init the joint-stereo decoding data */
-    q->weighting_delay[0] = 0;
-    q->weighting_delay[1] = 7;
-    q->weighting_delay[2] = 0;
-    q->weighting_delay[3] = 7;
-    q->weighting_delay[4] = 0;
-    q->weighting_delay[5] = 7;
-
-    for (i = 0; i < 4; i++) {
-        q->matrix_coeff_index_prev[i] = 3;
-        q->matrix_coeff_index_now[i]  = 3;
-        q->matrix_coeff_index_next[i] = 3;
-    }
-
     ff_atrac_init_gain_compensation(&q->gainc_ctx, 4, 3);
 
     q->units = (ChannelUnit *)av_mallocz_array(channels, sizeof(*q->units));
+    if (!q->units) {
+        atrac3_free(q);
+        return nullptr;
+    }
+    atrac3_flush_buffers(q);
     return q;
 }

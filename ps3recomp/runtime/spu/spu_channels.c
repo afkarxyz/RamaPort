@@ -3758,7 +3758,9 @@ static __attribute__((noinline)) void spu_ib_resolve_full(spu_context* ctx)
                 int32_t step = (ls_32800 == 0u) ? (need >> 1) : need;
                 if (step > 1023) step = 1023;
 
-                int channels = (int)ctx->ls[(desc_lsa + 0x2Eu) & SPU_LS_MASK];
+                /* EF10 gets the channel count from byte 1 of desc+0x20
+                 * (rotqbyi 14, low byte of the preferred word). */
+                int channels = (int)ctx->ls[(desc_lsa + 0x21u) & SPU_LS_MASK];
                 if (channels < 1) channels = 1;
                 if (channels > 2) channels = 2;
 
@@ -3869,6 +3871,7 @@ static __attribute__((noinline)) void spu_ib_resolve_full(spu_context* ctx)
 
                 int total_out = need + 24;
                 for (int c = 0; c < channels; c++) {
+                    /* ATRAC uses the planar copy at guest PC 0x7B88. */
                     uint32_t base = (out_lsa + (uint32_t)c * 0x1000u) & SPU_LS_MASK;
                     int16_t s16 = sl->last_sample[c];
                     for (int i = 0; i < total_out; i++) {

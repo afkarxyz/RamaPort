@@ -3,6 +3,7 @@
 mod astryx;
 mod icons;
 mod iso;
+mod kit;
 
 use std::cell::RefCell;
 use std::fs;
@@ -14,10 +15,11 @@ use std::thread;
 
 use rune::{
     Align, App as RuneApp, AppHandle, AppSpec, Cx, El, Image, ImageCache, SurfaceFit, TextEdit,
-    TextStyle, Transition, Tx, WindowHandle, WindowOptions, col, el, row, text,
+    Transition, WindowHandle, WindowOptions, col, el, row, text,
 };
 
-use crate::astryx::{Placement, Size, Theme, Variant};
+use crate::astryx::{Kit, WindowButtons};
+use crate::kit::{self as ui, Placement};
 
 const SIZES: &[(&str, &str)] = &[
     ("1280x720", "1280 × 720 (720p)"),
@@ -527,507 +529,330 @@ fn find_game_exe() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-fn body(kit: &Theme, value: impl Into<String>) -> El {
-    text(value).font(kit.ty.ui).color(kit.c.text_base)
-}
-
-fn muted(kit: &Theme, value: impl Into<String>) -> El {
+fn muted(kit: &Kit, value: impl Into<String>) -> El {
     text(value).font(kit.ty.ui).color(kit.c.text_muted)
 }
 
-fn medium(kit: &Theme, value: &str) -> El {
-    text(value).font(kit.ty.ui_medium).color(kit.c.text_base)
+/// A kit button's press handler from a plain state change.
+fn press(f: impl Fn(&mut App) + 'static) -> ui::Press<App> {
+    Some(Box::new(move |app: &mut App, _| f(app)))
 }
 
-fn section_header(kit: &Theme, title: &str) -> El {
-    col()
-        .w_full()
-        .gap(6.0)
-        .pb(4.0)
-        .child(medium(kit, title))
-        .child(astryx::divider(kit))
-}
-
-fn setting_row(kit: &Theme, label: &str, control: El) -> El {
-    row()
-        .w_full()
-        .h(34.0)
-        .center_y()
-        .justify_between()
-        .gap(12.0)
-        .child(body(kit, label))
-        .child(control)
-}
-
-fn view(app: &App, _: &mut Cx<App>) -> El {
-    let kit = Theme::neutral_dark();
-    let mut overlays = Vec::new();
-    let playing = app.playing;
-
+fn header(app: &App, kit: &Kit) -> El {
     let mut brand = row().gap(8.0).center_y().window_drag();
-    if let Some(ic) = &app.icon {
-        brand = brand.child(el().size(28.0, 28.0).pixels_fit(ic.pixels(), SurfaceFit::Fit));
+    if let Some(icon) = &app.icon {
+        brand = brand.child(el().size(26.0, 26.0).pixels_fit(icon.pixels(), SurfaceFit::Fit));
     }
     brand = brand
-        .child(
-            text("RamaPort")
-                .font(TextStyle::new(17.0, 650.0))
-                .color(kit.c.text_base),
-        )
-        .child(muted(&kit, concat!("v", env!("CARGO_PKG_VERSION"))));
-
-    let nav_btn = |key: &str, label: &str, glyph: &'static rune::Icon, page: Page| {
-        let active = app.page == page;
-        astryx::button(
-            &kit,
+        .child(text("RamaPort").font(kit.subheading).color(kit.c.text_strong))
+        .child(muted(kit, concat!("v", env!("CARGO_PKG_VERSION"))));
+    let tabs = [
+        ("Garage", "nav-garage", &icons::FLAG, Page::Garage),
+        ("Settings", "nav-settings", &icons::SLIDERS, Page::Settings),
+    ];
+    let nav = row().key("navigation").gap(4.0).children(tabs.into_iter().map(|(label, key, glyph, page)| {
+        let variant = if app.page == page { ui::Variant::Secondary } else { ui::Variant::Ghost };
+        ui::button(
+            kit,
             key,
             label,
             Some(glyph),
-            if active { Variant::Secondary } else { Variant::Ghost },
-            Size::Regular,
+            variant,
+            ui::Size::Regular,
             false,
-            Some(Box::new(move |app: &mut App, _| {
+            press(move |app| {
                 app.page = page;
                 app.open_select = None;
-            })),
-        )
-    };
-
-    let nav = row()
-        .gap(6.0)
-        .center_y()
-        .child(nav_btn("nav-garage", "Garage", &icons::FLAG, Page::Garage))
-        .child(nav_btn(
-            "nav-settings",
-            "Settings",
-            &icons::SETTINGS,
-            Page::Settings,
-        ));
-
-    let win_btns = row()
-        .gap(6.0)
-        .center_y()
-        .child(astryx::icon_button(
-            &kit,
-            "win-min",
-            "Minimize",
-            &icons::MINIMIZE,
-            true,
-            false,
-            Size::Large,
-            |_: &mut App, tx| {
-                tx.minimize();
-            },
-        ))
-        .child(astryx::icon_button(
-            &kit,
-            "win-close",
-            "Close",
-            &icons::CLOSE,
-            true,
-            true,
-            Size::Large,
-            |_: &mut App, tx| {
-                tx.close_window();
-            },
-        ));
-
-    let header = row()
-        .key("header")
-        .h(52.0)
-        .px(18.0)
-        .gap(12.0)
-        .fill(kit.c.layer_01)
-        .center_y()
-        .child(brand)
-        .child(el().grow(1.0).h_full().window_drag())
-        .child(nav)
-        .child(el().grow(1.0).h_full().window_drag())
-        .child(win_btns);
-
-    let main_content = match app.page {
-        Page::Garage => {
-            if let Some(cover) = &app.cover {
-                el().key("garage-page")
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .w_full()
-                    .fill(kit.c.bg_base)
-                    .pixels_fit(cover.pixels(), SurfaceFit::Fill)
-                    .surface_anchor(Align::Center, Align::End)
-            } else {
-                col()
-                    .key("welcome-page")
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .w_full()
-                    .center()
-                    .gap(12.0)
-                    .fill(kit.c.bg_base)
-                    .child(
-                        text("Cars: Race-O-Rama (BLUS30319)")
-                            .font(TextStyle::new(20.0, 650.0))
-                            .color(kit.c.text_base),
-                    )
-                    .child(muted(
-                        &kit,
-                        "Select your decrypted PS3 ISO or extracted folder containing PS3_GAME.",
-                    ))
-                    .child(
-                        row()
-                            .gap(8.0)
-                            .child(astryx::button(
-                                &kit,
-                                "pick-iso",
-                                "Choose ISO…",
-                                Some(&icons::PACKAGE),
-                                Variant::Primary,
-                                Size::Regular,
-                                false,
-                                Some(Box::new(|app: &mut App, _| app.pick_iso())),
-                            ))
-                            .child(astryx::button(
-                                &kit,
-                                "pick-game",
-                                "Choose Folder…",
-                                Some(&icons::FOLDER),
-                                Variant::Secondary,
-                                Size::Regular,
-                                false,
-                                Some(Box::new(|app: &mut App, _| app.pick_folder())),
-                            )),
-                    )
-            }
-        }
-        Page::Settings => {
-            let size_labels: Vec<String> = SIZES.iter().map(|(_, l)| (*l).to_owned()).collect();
-            let current_size = SIZES
-                .iter()
-                .find(|(k, _)| *k == app.settings.size)
-                .map_or(app.settings.size.as_str(), |(_, l)| *l);
-            let size_sel = astryx::select(
-                &kit,
-                "size-select",
-                "Resolution",
-                current_size,
-                &size_labels,
-                190.0,
-                210.0,
-                Placement::BottomEnd,
-                playing,
-                app.open_select.as_deref() == Some("size-select"),
-                |app: &mut App| {
-                    app.open_select = if app.open_select.as_deref() == Some("size-select") {
-                        None
-                    } else {
-                        Some("size-select".to_owned())
-                    };
-                },
-                |app: &mut App| app.open_select = None,
-                |app: &mut App, chosen: &str, _| {
-                    if let Some((k, _)) = SIZES.iter().find(|(_, l)| *l == chosen) {
-                        app.settings.size = (*k).to_owned();
-                    }
-                    app.open_select = None;
-                },
-                &mut overlays,
-            );
-
-            let mode_labels: Vec<String> = MODES.iter().map(|s| (*s).to_owned()).collect();
-            let mode_sel = astryx::select(
-                &kit,
-                "mode-select",
-                "Display Mode",
-                &app.settings.mode,
-                &mode_labels,
-                190.0,
-                190.0,
-                Placement::BottomEnd,
-                playing,
-                app.open_select.as_deref() == Some("mode-select"),
-                |app: &mut App| {
-                    app.open_select = if app.open_select.as_deref() == Some("mode-select") {
-                        None
-                    } else {
-                        Some("mode-select".to_owned())
-                    };
-                },
-                |app: &mut App| app.open_select = None,
-                |app: &mut App, chosen: &str, _| {
-                    app.settings.mode = chosen.to_owned();
-                    app.open_select = None;
-                },
-                &mut overlays,
-            );
-
-            let rate_labels: Vec<String> = RATES.iter().map(|s| (*s).to_owned()).collect();
-            let rate_sel = astryx::select(
-                &kit,
-                "rate-select",
-                "Frame Rate Limit",
-                &app.settings.rate,
-                &rate_labels,
-                190.0,
-                190.0,
-                Placement::BottomEnd,
-                playing,
-                app.open_select.as_deref() == Some("rate-select"),
-                |app: &mut App| {
-                    app.open_select = if app.open_select.as_deref() == Some("rate-select") {
-                        None
-                    } else {
-                        Some("rate-select".to_owned())
-                    };
-                },
-                |app: &mut App| app.open_select = None,
-                |app: &mut App, chosen: &str, _| {
-                    app.settings.rate = chosen.to_owned();
-                    app.open_select = None;
-                },
-                &mut overlays,
-            );
-
-            let lang_labels: Vec<String> = LANGUAGES.iter().map(|s| (*s).to_owned()).collect();
-            let lang_sel = astryx::select(
-                &kit,
-                "lang-select",
-                "Language",
-                &app.settings.language,
-                &lang_labels,
-                190.0,
-                190.0,
-                Placement::BottomEnd,
-                playing,
-                app.open_select.as_deref() == Some("lang-select"),
-                |app: &mut App| {
-                    app.open_select = if app.open_select.as_deref() == Some("lang-select") {
-                        None
-                    } else {
-                        Some("lang-select".to_owned())
-                    };
-                },
-                |app: &mut App| app.open_select = None,
-                |app: &mut App, chosen: &str, _| {
-                    app.settings.language = chosen.to_owned();
-                    app.open_select = None;
-                },
-                &mut overlays,
-            );
-
-            let left = col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(8.0)
-                .child(section_header(&kit, "Display"))
-                .child(setting_row(&kit, "Display Mode", mode_sel))
-                .child(setting_row(&kit, "Resolution", size_sel))
-                .child(setting_row(&kit, "Frame Rate Limit", rate_sel))
-                .child(setting_row(
-                    &kit,
-                    "Vertical Sync (VSync)",
-                    astryx::switch(
-                        &kit,
-                        "vsync",
-                        "VSync",
-                        app.settings.vsync,
-                        playing,
-                        |app: &mut App, _| app.settings.vsync = !app.settings.vsync,
-                    ),
-                ));
-
-            let right = col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(8.0)
-                .child(section_header(&kit, "Game & Source"))
-                .child(setting_row(&kit, "Language", lang_sel))
-                .child(
-                    col()
-                        .w_full()
-                        .pt(6.0)
-                        .gap(8.0)
-                        .padding(12.0)
-                        .fill(kit.c.layer_01)
-                        .radius(kit.radius.md)
-                        .child(medium(&kit, "Game Source (ISO or Folder — BLUS30319)"))
-                        .child(
-                            row()
-                                .w_full()
-                                .gap(8.0)
-                                .center_y()
-                                .child(
-                                    astryx::text_input(
-                                        &kit,
-                                        "game-dir",
-                                        &app.source_edit,
-                                        "Game Source",
-                                        "PS3 ISO file or folder containing PS3_GAME",
-                                        playing || app.preparing,
-                                        |app: &mut App| &mut app.source_edit,
-                                        |_, _| {},
-                                    )
-                                    .grow(1.0)
-                                    .min_w(0.0),
-                                )
-                                .child(astryx::button(
-                                    &kit,
-                                    "browse-iso",
-                                    "ISO…",
-                                    Some(&icons::PACKAGE),
-                                    Variant::Secondary,
-                                    Size::Regular,
-                                    playing || app.preparing,
-                                    Some(Box::new(|app: &mut App, _| app.pick_iso())),
-                                ))
-                                .child(astryx::button(
-                                    &kit,
-                                    "browse-dir",
-                                    "Folder…",
-                                    Some(&icons::FOLDER),
-                                    Variant::Secondary,
-                                    Size::Regular,
-                                    playing || app.preparing,
-                                    Some(Box::new(|app: &mut App, _| app.pick_folder())),
-                                )),
-                        ),
-                );
-
-            let top = row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .child(
-                    text("Settings")
-                        .font(rune::tok::type_::TITLE)
-                        .color(kit.c.text_base),
-                )
-                .child(
-                    row()
-                        .gap(8.0)
-                        .child(astryx::button(
-                            &kit,
-                            "reset-settings",
-                            "Restore Defaults",
-                            Some(&icons::RESET),
-                            Variant::Secondary,
-                            Size::Regular,
-                            playing,
-                            Some(Box::new(|app: &mut App, _| {
-                                let dir = app.settings.game_dir.clone();
-                                app.settings = Settings::default();
-                                app.settings.game_dir = dir;
-                                let _ = app.settings.save(&app.settings_path);
-                                app.status = "Restored default settings".to_owned();
-                                app.error = false;
-                            })),
-                        ))
-                        .child(astryx::button(
-                            &kit,
-                            "save-settings",
-                            "Save Settings",
-                            Some(&icons::SAVE),
-                            Variant::Primary,
-                            Size::Regular,
-                            playing,
-                            Some(Box::new(|app: &mut App, _| {
-                                app.settings.game_dir = app.source_edit.text.trim().to_owned();
-                                let _ = app.settings.save(&app.settings_path);
-                                app.reload_artwork();
-                                app.status = "Settings saved".to_owned();
-                                app.error = false;
-                            })),
-                        )),
-                );
-
-            col()
-                .key("settings-page")
-                .grow(1.0)
-                .min_h(0.0)
-                .w_full()
-                .px(24.0)
-                .py(18.0)
-                .gap(16.0)
-                .fill(kit.c.bg_base)
-                .child(top)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(24.0)
-                        .child(left)
-                        .child(astryx::v_divider(&kit))
-                        .child(right),
-                )
-        }
-    };
-
-    let play_action = if playing {
-        let label = if app.stopping { "Stopping…" } else { "Stop" };
-        astryx::button(
-            &kit,
-            "footer-play-action",
-            label,
-            Some(&icons::STOP),
-            Variant::Destructive,
-            Size::Regular,
-            false,
-            (!app.stopping).then(|| {
-                let f: Box<dyn Fn(&mut App, &mut Tx) + 'static> =
-                    Box::new(|app: &mut App, _| app.stop_game());
-                f
             }),
         )
+    }));
+    // The window buttons are the launcher's own: Rune doesn't minimize a borderless window.
+    let captions = vec![
+        ui::icon_button(kit, "win-min", "Minimize", &astryx::icons::MINUS, true, false, ui::Size::Regular, |_: &mut App, tx| {
+            tx.minimize()
+        }),
+        ui::icon_button(kit, "win-close", "Close", &astryx::icons::X, true, true, ui::Size::Regular, |_: &mut App, tx| {
+            tx.close_window()
+        }),
+    ];
+    astryx::title_bar::<App>(
+        kit,
+        brand,
+        Some(nav),
+        captions,
+        WindowButtons { minimize: false, maximize: false, close: false },
+    )
+    .key("header")
+}
+
+/// Choose an ISO or a folder: the welcome page's and the source card's actions.
+fn source_actions(app: &App, kit: &Kit) -> El {
+    let busy = app.playing || app.preparing;
+    row()
+        .gap(8.0)
+        .center_y()
+        .child(ui::button(
+            kit,
+            "pick-iso",
+            "Choose ISO…",
+            Some(&icons::PACKAGE),
+            ui::Variant::Primary,
+            ui::Size::Large,
+            busy,
+            press(|app| app.pick_iso()),
+        ))
+        .child(ui::button(
+            kit,
+            "pick-folder",
+            "Choose Folder…",
+            Some(&icons::FOLDER_OPEN),
+            ui::Variant::Secondary,
+            ui::Size::Large,
+            busy,
+            press(|app| app.pick_folder()),
+        ))
+}
+
+fn garage(app: &App, kit: &Kit) -> El {
+    match &app.cover {
+        Some(cover) => el()
+            .key("garage-page")
+            .grow(1.0)
+            .min_h(0.0)
+            .w_full()
+            .fill(kit.c.bg_base)
+            .pixels_fit(cover.pixels(), SurfaceFit::Fill)
+            .surface_anchor(Align::Center, Align::End),
+        None => astryx::empty_page(
+            kit,
+            "welcome-page",
+            &icons::PACKAGE,
+            "Choose Your Game Source",
+            "Select your decrypted Cars: Race-O-Rama (BLUS30319) PS3 ISO or the extracted folder containing PS3_GAME.",
+            Some(source_actions(app, kit).mt(8.0)),
+        ),
+    }
+}
+
+/// A launcher select whose open menu is `app.open_select`.
+#[allow(clippy::too_many_arguments)]
+fn choice(
+    app: &App,
+    kit: &Kit,
+    key: &'static str,
+    title: &str,
+    current: &str,
+    labels: &[String],
+    on_choose: impl Fn(&mut App, &str) + Clone + 'static,
+    overlays: &mut Vec<El>,
+) -> El {
+    ui::select(
+        kit,
+        key,
+        title,
+        current,
+        labels,
+        SELECT_WIDTH,
+        SELECT_WIDTH,
+        Placement::BottomEnd,
+        app.playing,
+        app.open_select.as_deref() == Some(key),
+        move |app: &mut App| {
+            app.open_select = if app.open_select.as_deref() == Some(key) { None } else { Some(key.to_owned()) };
+        },
+        |app: &mut App| app.open_select = None,
+        move |app: &mut App, chosen: &str, _| {
+            on_choose(app, chosen);
+            app.open_select = None;
+        },
+        overlays,
+    )
+}
+
+const SELECT_WIDTH: f32 = 200.0;
+
+fn settings(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
+    let playing = app.playing;
+    let owned = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<String>>();
+    let size_labels: Vec<String> = SIZES.iter().map(|(_, l)| (*l).to_owned()).collect();
+    let current_size =
+        SIZES.iter().find(|(k, _)| *k == app.settings.size).map_or(app.settings.size.as_str(), |(_, l)| *l);
+    let mode = choice(app, kit, "mode-select", "Display Mode", &app.settings.mode, &owned(MODES), |app, chosen| {
+        app.settings.mode = chosen.to_owned()
+    }, overlays);
+    let size = choice(app, kit, "size-select", "Resolution", current_size, &size_labels, |app, chosen| {
+        if let Some((k, _)) = SIZES.iter().find(|(_, l)| *l == chosen) {
+            app.settings.size = (*k).to_owned();
+        }
+    }, overlays);
+    let rate = choice(app, kit, "rate-select", "Frame Rate Limit", &app.settings.rate, &owned(RATES), |app, chosen| {
+        app.settings.rate = chosen.to_owned()
+    }, overlays);
+    let language = choice(app, kit, "lang-select", "Language", &app.settings.language, &owned(LANGUAGES), |app, chosen| {
+        app.settings.language = chosen.to_owned()
+    }, overlays);
+    let vsync = ui::switch(kit, "vsync", "Vertical Sync (VSync)", app.settings.vsync, playing, |app: &mut App, _| {
+        app.settings.vsync = !app.settings.vsync
+    });
+
+    let display = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(6.0)
+        .child(astryx::section(kit, "Display", None).pb(4.0))
+        .child(astryx::field_row(kit, "Display Mode", "", mode))
+        .child(astryx::field_row(kit, "Resolution", "", size))
+        .child(astryx::field_row(kit, "Frame Rate Limit", "", rate))
+        .child(astryx::field_row(kit, "Vertical Sync (VSync)", "", vsync));
+    let game = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(6.0)
+        .child(astryx::section(kit, "Game", None).pb(4.0))
+        .child(astryx::field_row(kit, "Language", "", language));
+
+    let source_input = ui::text_input(
+        kit,
+        "game-dir",
+        &app.source_edit,
+        "Game Source",
+        "PS3 ISO file or folder containing PS3_GAME",
+        playing || app.preparing,
+        |app: &mut App| &mut app.source_edit,
+        |_, _| {},
+    )
+    .grow(1.0)
+    .min_w(0.0);
+    let source = astryx::card(
+        kit,
+        "source",
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(text("Game Source").font(kit.ty.ui_medium).color(kit.c.text_strong))
+            .child(
+                text("A decrypted PS3 ISO or the folder containing PS3_GAME (BLUS30319).")
+                    .font(kit.ty.small)
+                    .color(kit.c.text_muted),
+            )
+            .child(row().w_full().center_y().gap(8.0).child(source_input).child(source_actions(app, kit))),
+    );
+
+    let actions = row()
+        .gap(8.0)
+        .child(ui::button(
+            kit,
+            "reset-settings",
+            "Restore Defaults",
+            Some(&astryx::icons::ROTATE_CCW),
+            ui::Variant::Secondary,
+            ui::Size::Large,
+            playing,
+            press(|app| {
+                let dir = app.settings.game_dir.clone();
+                app.settings = Settings::default();
+                app.settings.game_dir = dir;
+                let _ = app.settings.save(&app.settings_path);
+                app.status = "Restored Default Settings".to_owned();
+                app.error = false;
+            }),
+        ))
+        .child(ui::button(
+            kit,
+            "save-settings",
+            "Save Settings",
+            Some(&icons::SAVE),
+            ui::Variant::Primary,
+            ui::Size::Large,
+            playing,
+            press(|app| {
+                app.settings.game_dir = app.source_edit.text.trim().to_owned();
+                let _ = app.settings.save(&app.settings_path);
+                app.reload_artwork();
+                app.status = "Settings Saved".to_owned();
+                app.error = false;
+            }),
+        ));
+
+    let content = col()
+        .w_full()
+        .gap(20.0)
+        .pb(20.0)
+        .child(row().w_full().gap(24.0).child(display).child(ui::v_divider(kit)).child(game))
+        .child(source);
+    col()
+        .key("settings-page")
+        .grow(1.0)
+        .min_h(0.0)
+        .fill(kit.c.page)
+        .items_stretch()
+        .gap(16.0)
+        .px(astryx::layout::PAGE_INSET)
+        .pt(20.0)
+        .child(astryx::page_header(kit, "Settings", "Display, language and the game source.", vec![actions]))
+        .child(ui::scroll_area(kit, "settings-scroll", content))
+}
+
+fn footer(app: &App, kit: &Kit) -> El {
+    let status = col()
+        .min_w(0.0)
+        .gap(3.0)
+        .child(text(&app.status).font(kit.ty.ui).color(if app.error { kit.c.danger.fg } else { kit.c.text_base }))
+        .child(
+            text(format!(
+                "{}  ·  {}  ·  {}  ·  D3D12",
+                app.settings.size.replace('x', " × "),
+                app.settings.rate,
+                app.settings.mode
+            ))
+            .font(kit.ty.small)
+            .color(kit.c.text_muted),
+        );
+    let play = if app.playing {
+        let label = if app.stopping { "Stopping…" } else { "Stop" };
+        ui::button(
+            kit,
+            "footer-play-action",
+            label,
+            Some(&astryx::icons::SQUARE),
+            ui::Variant::Destructive,
+            ui::Size::Large,
+            false,
+            if app.stopping { None } else { press(|app| app.stop_game()) },
+        )
     } else {
-        astryx::button(
-            &kit,
+        ui::button(
+            kit,
             "footer-play-action",
             "Play",
-            Some(&icons::PLAY),
-            Variant::Primary,
-            Size::Regular,
-            false,
-            Some(Box::new(|app: &mut App, _| app.launch_game())),
+            Some(&astryx::icons::PLAY),
+            ui::Variant::Primary,
+            ui::Size::Large,
+            app.preparing,
+            press(|app| app.launch_game()),
         )
     }
     .w(124.0)
     .transition(Transition::none());
+    astryx::status_bar(kit, status, vec![play]).key("footer").min_h(64.0)
+}
 
-    let size_short = app.settings.size.replace('x', " × ");
-    let footer = row()
-        .key("footer")
-        .h(70.0)
-        .px(22.0)
-        .center_y()
-        .gap(14.0)
-        .fill(kit.c.layer_01)
-        .child(
-            col()
-                .min_w(0.0)
-                .grow(1.0)
-                .gap(3.0)
-                .child(body(&kit, &app.status).color(if app.error {
-                    kit.c.danger.fg
-                } else {
-                    kit.c.text_base
-                }))
-                .child(muted(
-                    &kit,
-                    format!(
-                        "{size_short}  ·  {}  ·  {}  ·  D3D12",
-                        app.settings.rate, app.settings.mode
-                    ),
-                )),
-        )
-        .child(play_action);
-
+fn view(app: &App, _: &mut Cx<App>) -> El {
+    let kit = ui::theme();
+    let mut overlays = Vec::new();
+    let page = match app.page {
+        Page::Garage => garage(app, kit),
+        Page::Settings => settings(app, kit, &mut overlays),
+    };
     let shell = col()
         .key("shell")
         .w_full()
         .h_full()
-        .fill(kit.c.bg_base)
-        .child(header)
-        .child(main_content)
-        .child(footer);
-
+        .fill(kit.c.page)
+        .items_stretch()
+        .child(header(app, kit))
+        .child(page)
+        .child(footer(app, kit));
     astryx::root(shell, overlays)
 }
 

@@ -15991,8 +15991,8 @@ static rsx_backend s_d3d12_backend = {0};
 
 int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
 {
-    if (!s_d3d.draws) s_d3d.draws = s_draw_buf[0];   /* v59 */
     memset(&s_d3d, 0, sizeof(s_d3d));
+    s_d3d.draws = s_draw_buf[0];   /* v59: must be set AFTER memset(&s_d3d, 0) so first d3d12_clear before render_frame() never derefs NULL */
     s_d3d.width = width;
     s_d3d.height = height;
     {   /* v154 RES_SCALE */

@@ -298,6 +298,13 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep)
     fprintf(stderr, "\n[CRASH] code=0x%08lX rip=0x%016llX (+0x%llX %s+0x%llX) fault=0x%016llX vm_base=%p\n",
             code, (unsigned long long)rip, (unsigned long long)(rip - (ULONG_PTR)mod),
             name, (unsigned long long)disp, (unsigned long long)addr, (void*)vm_base);
+    void* bt[16];
+    USHORT nbt = CaptureStackBackTrace(0, 16, bt, NULL);
+    for (USHORT i = 0; i < nbt; i++) {
+        DWORD64 bdisp = 0;
+        const char* bname = SymFromAddr(GetCurrentProcess(), (DWORD64)bt[i], &bdisp, sym) ? sym->Name : "??";
+        fprintf(stderr, "  #%02u 0x%016llX %s+0x%llX\n", i, (unsigned long long)bt[i], bname, (unsigned long long)bdisp);
+    }
     fflush(stderr);
     return EXCEPTION_EXECUTE_HANDLER;
 }

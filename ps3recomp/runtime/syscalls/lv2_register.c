@@ -1821,9 +1821,24 @@ static int spu_deliver_user_event(spu_context* spu, uint32_t value)
      * the ports cellSpursAttachLv2EventQueue bound; the rest stays as it was. */
     extern uint32_t spurs_port_queue(uint32_t port);
     if (!spu->spu_group_id && (code >= 128 || !spurs_port_queue(code & 63))) {
-        if (code < 128) { static int n; if ((n < 16 && n++ < 16))
-            fprintf(stderr, "[spu-evt] SPURS user event on unbound port %u dropped (img=%d value=0x%08X)\n",
-                    code & 63, spu->image_id, value); }
+        if (code < 128) {
+            uint32_t mbox_data = spu->ch_out_mbox.count ? spu_channel_read(&spu->ch_out_mbox) : 0;
+            static int n;
+            if ((n < 16 && n++ < 16)) {
+                const char* msg = "";
+                if ((code & 63) == 1 && mbox_data && mbox_data + 16 < SPU_LS_SIZE) {
+                    uint32_t fmt_ls = ((uint32_t)spu->ls[mbox_data] << 24) | ((uint32_t)spu->ls[mbox_data+1] << 16) |
+                                      ((uint32_t)spu->ls[mbox_data+2] << 8) | spu->ls[mbox_data+3];
+                    if (fmt_ls < SPU_LS_SIZE) msg = (const char*)&spu->ls[fmt_ls];
+                }
+                fprintf(stderr, "[spu-evt] SPURS user event on unbound port %u dropped (img=%d value=0x%08X mbox=0x%08X) '%s'\n",
+                        code & 63, spu->image_id, value, mbox_data, msg);
+            }
+            if ((code & 63) == 1) {
+                spu_channel_write(&spu->ch_in_mbox, 0);
+                return 1;
+            }
+        }
         return 0;
     }
     /* Task-exit handlers signal an LV2 flag, not an SPU user-event queue.

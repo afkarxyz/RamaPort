@@ -16,10 +16,8 @@ An unofficial native Windows x64 port of *Cars: Race-O-Rama* (PS3).
 
 You need a Direct3D 12-capable graphics driver and a decrypted ISO or extracted game folder. Extract the full ZIP, open `RamaPort.exe`, select your game source, and click **Play**.
 
-[Player Guide](docs/QUICKSTART.md) · [Technical Notes & Build](ramaport-recomp/README.md) · [Settings Screenshot](docs/images/ramaport/RamaPort-Settings.png) · [Gameplay Screenshot](docs/images/ramaport/RamaPort-Gameplay.jpg) · [Ultrawide Screenshot](docs/images/ramaport/RamaPort-Ultrawide.jpg)
+[Settings Screenshot](docs/images/ramaport/RamaPort-Settings.png) · [Gameplay Screenshot](docs/images/ramaport/RamaPort-Gameplay.jpg) · [Ultrawide Screenshot](docs/images/ramaport/RamaPort-Ultrawide.jpg)
 
 ## Credits
 
 RamaPort uses ps3recomp for the game runtime, SDL3 for controller support, and Rune and Astryx for the launcher.
-
-[ps3recomp](ps3recomp/README.md) · [SDL3](sdl3/LICENSE.txt) · [Rune](https://github.com/anomalyco/rune) · [Astryx](launcher/src/bin/ramaport/astryx/assets/astryx.LICENSE) · [Launcher license](launcher/ramaport/Cargo.toml)

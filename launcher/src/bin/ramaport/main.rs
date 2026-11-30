@@ -6,6 +6,7 @@ mod icons;
 mod iso;
 mod kit;
 mod trophies;
+mod updater;
 mod view;
 
 use std::cell::RefCell;
@@ -24,6 +25,7 @@ use rune::{
 
 use crate::astryx::TableState;
 use crate::trophies::Trophy;
+use crate::updater::UpdateInfo;
 
 const SIZES: &[(&str, &str)] = &[
     ("1280x720", "1280 × 720 (720p)"),
@@ -257,6 +259,9 @@ struct App {
     stopping: bool,
     /// The saved source's backdrops are loading: the welcome page shows a loader meanwhile.
     loading: bool,
+    update_info: Option<Result<UpdateInfo, String>>,
+    checking_update: bool,
+    installing_update: bool,
 }
 
 impl App {
@@ -337,6 +342,9 @@ impl App {
             preparing: false,
             stopping: false,
             loading,
+            update_info: None,
+            checking_update: false,
+            installing_update: false,
         }
     }
 
@@ -347,6 +355,82 @@ impl App {
         if self.page == Page::Trophies {
             self.load_trophies();
         }
+        if std::env::var_os("RAMAPORT_SMOKE_PAGE").is_none() {
+            self.check_for_updates(false);
+        }
+    }
+
+    fn check_for_updates(&mut self, manual: bool) {
+        if self.checking_update || self.installing_update {
+            return;
+        }
+        self.checking_update = true;
+        let handle = self.handle.clone();
+        let current = env!("CARGO_PKG_VERSION").to_owned();
+        thread::spawn(move || {
+            let res = updater::check_update(&current);
+            handle.update(move |app, _| {
+                app.checking_update = false;
+                if manual {
+                    match &res {
+                        Ok(info) if info.available => {
+                            app.push_toast(
+                                format!("Update Available: {}", info.tag),
+                                Some(info.title.clone()),
+                                false,
+                            );
+                        }
+                        Ok(info) => {
+                            app.push_toast(
+                                "RamaPort is Up to Date",
+                                Some(format!("Latest release: {}", info.tag)),
+                                false,
+                            );
+                        }
+                        Err(err) => {
+                            app.push_toast("Update Check Unavailable", Some(err.clone()), true);
+                        }
+                    }
+                } else if let Ok(info) = &res
+                    && info.available
+                {
+                    app.push_toast(
+                        format!("Update Available: {}", info.tag),
+                        Some("Open Settings → Source & System to update.".to_owned()),
+                        false,
+                    );
+                }
+                app.update_info = Some(res);
+            });
+        });
+    }
+
+    fn install_update(&mut self, asset_url: String, fallback_url: String) {
+        if self.installing_update || self.playing {
+            return;
+        }
+        if asset_url.is_empty() {
+            if let Err(err) = updater::open_release_url(&fallback_url) {
+                self.push_toast("Could Not Open Release Page", Some(err), true);
+            }
+            return;
+        }
+        self.installing_update = true;
+        let handle = self.handle.clone();
+        thread::spawn(move || {
+            let res = updater::install_update(&asset_url);
+            handle.update(move |app, _| {
+                match res {
+                    Ok(()) => {
+                        std::process::exit(0);
+                    }
+                    Err(err) => {
+                        app.installing_update = false;
+                        app.push_toast("Update Failed", Some(err), true);
+                    }
+                }
+            });
+        });
     }
 
     fn cache(&self) -> Option<Arc<ImageCache>> {
@@ -1191,12 +1275,10 @@ fn builtin_save_template() -> Option<PathBuf> {
 
 fn discover_save_slots() -> Vec<SaveSlot> {
     let default_root = savedata_dir();
-    let default_detail = read_sfo_summary(&default_root.join("BLUS30319-0"))
-        .unwrap_or_else(|| "Start or continue your own game.".to_owned());
     let mut slots = vec![SaveSlot {
         id: "default".to_owned(),
         label: "Default Save".to_owned(),
-        detail: default_detail,
+        detail: "Start or continue your own game.".to_owned(),
         root: default_root,
         builtin: false,
     }];

@@ -635,7 +635,7 @@ fn settings(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
                 kit,
                 "presets",
                 "Quick Presets",
-                "Resolution, internal scale and quality in one choice.",
+                "",
                 PRESETS.iter().map(|(key, preset)| preset_button(kit, key, *preset, active)).collect(),
             );
             let left = col()
@@ -818,6 +818,65 @@ fn settings(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
                     .child(row().center_y().gap(8.0).child(source).child(source_actions(app, kit))),
             );
 
+            let (update_title, update_detail, download_target) = if app.installing_update {
+                (
+                    "Downloading & Installing Update…".to_owned(),
+                    "RamaPort will close, extract the new version, and restart automatically.".to_owned(),
+                    None,
+                )
+            } else if app.checking_update {
+                (
+                    "Checking GitHub Releases…".to_owned(),
+                    format!("Installed version: v{}", env!("CARGO_PKG_VERSION")),
+                    None,
+                )
+            } else {
+                match &app.update_info {
+                    Some(Ok(info)) if info.available => (
+                        format!("New Release Available: {}", info.tag),
+                        format!("{}  ·  Installed: v{}", info.title, env!("CARGO_PKG_VERSION")),
+                        Some((info.asset_url.clone(), info.url.clone())),
+                    ),
+                    Some(Ok(info)) => (
+                        format!("RamaPort is Up to Date (v{})", env!("CARGO_PKG_VERSION")),
+                        format!("Latest GitHub Release: {} ({})", info.tag, info.title),
+                        None,
+                    ),
+                    Some(Err(err)) => (
+                        format!("RamaPort v{}", env!("CARGO_PKG_VERSION")),
+                        err.clone(),
+                        None,
+                    ),
+                    None => (
+                        format!("Installed Version: v{}", env!("CARGO_PKG_VERSION")),
+                        "Check GitHub Releases for new RamaPort updates.".to_owned(),
+                        None,
+                    ),
+                }
+            };
+            let mut update_actions = row().gap(8.0).center_y();
+            if let Some((asset_url, fallback_url)) = download_target {
+                update_actions = update_actions.child(action(
+                    kit,
+                    "download-update",
+                    "Update Now",
+                    &icons::UPLOAD,
+                    (!busy(app) && !app.installing_update)
+                        .then(|| press(move |app| app.install_update(asset_url.clone(), fallback_url.clone()))),
+                    ButtonVariant::Contrast,
+                ));
+            }
+            update_actions = update_actions.child(action(
+                kit,
+                "check-update",
+                if app.checking_update { "Checking…" } else { "Check for Updates" },
+                &icons::RESET,
+                (!app.checking_update && !app.installing_update)
+                    .then(|| press(|app| app.check_for_updates(true))),
+                ButtonVariant::Neutral,
+            ));
+            let update_card = astryx::action_card(kit, "update", &update_title, &update_detail, vec![update_actions]);
+
             let saves_card = astryx::action_card(
                 kit,
                 "savedata",
@@ -871,6 +930,7 @@ fn settings(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
                 .w_full()
                 .gap(12.0)
                 .child(source_card.key("source-card"))
+                .child(update_card.key("update-card"))
                 .child(saves_card.key("saves-card"))
                 .child(diag_card.key("diag-card"))
                 .child(support_card.key("support-card"))
@@ -900,7 +960,7 @@ fn settings(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
             active.then(|| press(|app| app.save_settings())),
             ButtonVariant::Contrast,
         ));
-    page_frame(kit, "settings-page", "Settings", "Graphics, gameplay, input and the game source.", header_actions)
+    page_frame(kit, "settings-page", "Settings", "", header_actions)
         .child(tab_bar)
         .child(
             scroll(kit, scroll_key, content.pb(12.0))
@@ -960,7 +1020,7 @@ fn controls(app: &App, kit: &Kit) -> El {
             .key(format!("control-{index}")),
         );
     }
-    page_frame(kit, "controls-page", "Controls", "Keyboard, DualShock and Xbox bindings for each action.", row())
+    page_frame(kit, "controls-page", "Controls", "", row())
         .child(headings)
         .child(scroll(kit, "controls-scroll", list.pr(14.0)))
 }
@@ -1025,7 +1085,7 @@ fn saves(app: &App, kit: &Kit) -> El {
         kit,
         "saves-page",
         "Saves",
-        "Your own progress, built-in saves, and decrypted PS3 saves you imported.",
+        "",
         action(
             kit,
             "import-save",

@@ -1371,17 +1371,34 @@ static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
 
     /* Sweep only the range still being skipped; the walker will consume the
      * fences inside the block itself, and pushing them here too would publish
-     * every one twice. */
+     * every one twice. If the ring wrapped (*getoff > land) and s_last_ring_off
+     * is also past land, sweep from the start of land's 1 MB IO page so we never
+     * drop a SET_REFERENCE / label write across a ring wrap. */
     u32 from = (*getoff <= land) ? *getoff : s_last_ring_off;
+    if (from >= land && land > 0) {
+        u32 seg_start = land & ~0xFFFFFu;
+        if (gcm_io2ea(seg_start)) from = seg_start;
+    }
     if (from < land) {
         unsigned rescued = 0;
+        u32 resync_sem_off = 0;
         for (u32 io = from; io + 8 <= land; io += 4) {
             u32 ea = gcm_io2ea(io); if (!ea) continue;
             u32 w = vm_read32(ea);
-            if ((w >> 29) != 0 || (w & 0x1FFCu) != 0x0050u) continue;
+            if ((w >> 29) != 0) continue;
+            u32 m = w & 0x1FFCu;
             u32 dea = gcm_io2ea(io + 4); if (!dea) continue;
-            gcm_ref_push_at(vm_read32(dea), io);
-            rescued++;
+            if (m == 0x0050u) {
+                gcm_ref_push_at(vm_read32(dea), io);
+                rescued++;
+            } else if (m == 0x1D6Cu) {
+                resync_sem_off = vm_read32(dea);
+            } else if (m == 0x1D70u) {
+                u32 raw = vm_read32(dea);
+                u32 val = (raw & 0xff00ff00u) | ((raw >> 16) & 0xffu) | ((raw & 0xffu) << 16);
+                vm_write32(GCM_LABEL_GUEST_BASE + (resync_sem_off & 0x00FFFFFFu), val);
+                rescued++;
+            }
         }
         if (rescued) { static int m = 0; if ((m < 8 && m++ < 8))
             fprintf(stderr, "[cellGcmSys] resync rescued %u fence(s) from"
@@ -1885,13 +1902,63 @@ static void gcm_rsx_process_fifo_unlocked(void)
                * CPU the guest needs. Stop this pass instead; the next one
                * re-reads the word, so a patched jump is still followed. */
               if (tgt == s_fifo_getoff) {
-                  /* Parked. If the title has meanwhile moved `put` somewhere
-                   * else, it has switched to its other segment and left this
-                   * park standing -- it only patches a park when it reuses that
-                   * block. Waiting for a patch that will not come freezes the
-                   * FIFO for the rest of the run, so follow the write head. */
-                  if (put != s_fifo_getoff) { gcm_fifo_dump_around(s_fifo_getoff);
-                                              gcm_fifo_resync_why("jump-park", &s_fifo_getoff, put); }
+                  /* JTS (Jump-To-Self) hole / park:
+                   * Many PS3 titles (Sony Edge / Incinerator frag-patch) leave a
+                   * JTS word in the active command stream and advance `put` past
+                   * it while an SPU job patches the JTS into a NOP or JUMP.
+                   * Wait briefly (short spin + up to GCM_JTS_TIMEOUT ms) for the
+                   * SPU to patch it before treating it as an abandoned park. */
+                  if (put != s_fifo_getoff) {
+                      static u32 jts_get = 0xFFFFFFFFu;
+                      static long long jts_t0_us = 0;
+                      static long long jts_tmo_us = 0;
+                      static unsigned long jts_patched = 0, jts_timedout = 0;
+                      static LARGE_INTEGER jts_freq;
+                      if (!jts_tmo_us) {
+                          QueryPerformanceFrequency(&jts_freq);
+                          const char* e = getenv("GCM_JTS_TIMEOUT_US");
+                          jts_tmo_us = (e && *e) ? atoll(e) : 1500LL;
+                      }
+                      LARGE_INTEGER now_q;
+                      QueryPerformanceCounter(&now_q);
+                      long long now_us = (now_q.QuadPart * 1000000LL) / jts_freq.QuadPart;
+                      if (jts_get != s_fifo_getoff) {
+                          jts_get = s_fifo_getoff;
+                          jts_t0_us = now_us;
+                      }
+                      {
+                          long long spin_end = now_us + 250LL;
+                          do {
+                              if (vm_read32(ea) != w) break;
+                              SwitchToThread();
+                              QueryPerformanceCounter(&now_q);
+                              now_us = (now_q.QuadPart * 1000000LL) / jts_freq.QuadPart;
+                          } while (now_us < spin_end);
+                      }
+                      if (vm_read32(ea) != w) {
+                          jts_patched++;
+                          if (jts_patched <= 6)
+                              fprintf(stderr, "[JTS] hole @0x%08X patched -> 0x%08X (after %lld us, #%lu)\n",
+                                      s_fifo_getoff, vm_read32(ea), now_us - jts_t0_us, jts_patched);
+                          jts_get = 0xFFFFFFFFu;
+                          continue;
+                      }
+                      if (now_us - jts_t0_us < jts_tmo_us) {
+                          why = "jts-wait";
+                          break;
+                      }
+                      jts_timedout++;
+                      jts_get = 0xFFFFFFFFu;
+                      if (gcm_io2ea(s_fifo_getoff + 4)) {
+                          if (jts_timedout <= 8)
+                              fprintf(stderr, "[JTS] hole @0x%08X unpatched after %lld us (put=0x%08X) -- stepping +4 (#%lu)\n",
+                                      s_fifo_getoff, now_us - jts_t0_us, put, jts_timedout);
+                          s_fifo_getoff += 4;
+                          continue;
+                      }
+                      gcm_fifo_dump_around(s_fifo_getoff);
+                      gcm_fifo_resync_why("jump-park", &s_fifo_getoff, put);
+                  }
                   break;
               }
               s_fifo_getoff = tgt; }
@@ -2538,7 +2605,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
       } else burned = 0; }
 
     { static u32 last = 0xFFFFFFFFu; static int stuck = 0;
-      if (s_fifo_getoff == last && s_fifo_getoff != put) {
+      if (s_fifo_getoff == last && s_fifo_getoff != put && strcmp(why, "jts-wait") != 0) {
           if (++stuck >= 8) { gcm_fifo_dump_around(s_fifo_getoff);
                              gcm_fifo_resync_why("stuck-get", &s_fifo_getoff, put); stuck = 0; }
       } else { stuck = 0; last = s_fifo_getoff; } }

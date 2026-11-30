@@ -84,6 +84,7 @@ extern "C" {
 typedef struct sys_fs_fd_info {
     int    active;
     FILE*  fp;
+    int    iso_handle; /* >0 if backed by ISO9660 streaming VFS */
     char   path[512];  /* host path */
     int    flags;
 } sys_fs_fd_info;

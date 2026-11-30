@@ -31,6 +31,14 @@ sys_fs_fd_info  g_sys_fs_fds[SYS_FS_FD_MAX];
 sys_fs_dir_info g_sys_fs_dirs[SYS_FS_DIR_MAX];
 char            g_sys_fs_root[512] = ".";
 
+/* ISO9660 streaming VFS bridge (implemented in runtime/ppu/ppu_fs.cpp) */
+extern int     ps3_iso_open(const char* gpath, int* out_handle);
+extern size_t  ps3_iso_read(int handle, void* dst, size_t size);
+extern int64_t ps3_iso_lseek(int handle, int64_t offset, int origin);
+extern int     ps3_iso_fstat(int handle, uint64_t* out_size);
+extern int     ps3_iso_stat(const char* gpath, uint64_t* out_size, int* out_is_dir);
+extern void    ps3_iso_close(int handle);
+
 static void write_be32(uint32_t addr, uint32_t val)
 {
     uint32_t* p = (uint32_t*)vm_to_host(addr);
@@ -324,6 +332,26 @@ int64_t sys_fs_open(ppu_context* ctx)
     if (slot < 0)
         return (int64_t)(int32_t)CELL_ENOMEM;
 
+    /* Direct ISO9660 streaming VFS ($PS3_ISO_PATH) for read-only /dev_bdvd and /app_home */
+    if ((flags & CELL_FS_O_ACCMODE) == CELL_FS_O_RDONLY && ps3_path) {
+        int iso_h = 0;
+        int irc = ps3_iso_open(ps3_path, &iso_h);
+        if (irc == 1) return (int64_t)(int32_t)CELL_EISDIR;
+        if (irc == 0 && iso_h > 0) {
+            fprintf(stderr, "[sys_fs] open OK (ISO): %s\n", ps3_path);
+            sys_fs_fd_info* f = &g_sys_fs_fds[slot];
+            f->active     = 1;
+            f->fp         = NULL;
+            f->iso_handle = iso_h;
+            f->flags      = flags;
+            strncpy(f->path, ps3_path, sizeof(f->path) - 1);
+            f->path[sizeof(f->path) - 1] = '\0';
+            int32_t fd = slot + 3;
+            write_be32(fd_out, (uint32_t)fd);
+            return CELL_OK;
+        }
+    }
+
     /* Determine fopen mode from PS3 flags */
     const char* mode;
     int access = flags & CELL_FS_O_ACCMODE;
@@ -428,9 +456,10 @@ int64_t sys_fs_open(ppu_context* ctx)
     fprintf(stderr, "[sys_fs] open OK: %s\n", host_path);
 
     sys_fs_fd_info* f = &g_sys_fs_fds[slot];
-    f->active = 1;
-    f->fp     = fp;
-    f->flags  = flags;
+    f->active     = 1;
+    f->fp         = fp;
+    f->iso_handle = 0;
+    f->flags      = flags;
     strncpy(f->path, host_path, sizeof(f->path) - 1);
     f->path[sizeof(f->path) - 1] = '\0';
 
@@ -461,10 +490,16 @@ int64_t sys_fs_read(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_EBADF;
 
     sys_fs_fd_info* f = &g_sys_fs_fds[slot];
-    if (!f->active || !f->fp)
+    if (!f->active || (!f->fp && f->iso_handle <= 0))
         return (int64_t)(int32_t)CELL_EBADF;
 
     void* buf = vm_to_host(buf_addr);
+    if (f->iso_handle > 0) {
+        if (size) vm_commit(buf_addr, (uint32_t)size);
+        size_t nread = ps3_iso_read(f->iso_handle, buf, (size_t)size);
+        if (nread_addr != 0) write_be64(nread_addr, (uint64_t)nread);
+        return CELL_OK;
+    }
     long pos_before = ftell(f->fp);
     /* The VM commits pages on first user-mode touch; a read the CRT hands to
      * the kernel (anything past its 4 KB buffer) into a still-reserved page
@@ -569,6 +604,10 @@ int64_t sys_fs_close(ppu_context* ctx)
     if (!f->active)
         return (int64_t)(int32_t)CELL_EBADF;
 
+    if (f->iso_handle > 0) {
+        ps3_iso_close(f->iso_handle);
+        f->iso_handle = 0;
+    }
     if (f->fp) {
         fclose(f->fp);
         f->fp = NULL;
@@ -603,7 +642,7 @@ int64_t sys_fs_lseek(ppu_context* ctx)
     }
 
     sys_fs_fd_info* f = &g_sys_fs_fds[slot];
-    if (!f->active || !f->fp) {
+    if (!f->active || (!f->fp && f->iso_handle <= 0)) {
         if (pos_addr)
             write_be64(pos_addr, 0);
         return 0;
@@ -615,6 +654,13 @@ int64_t sys_fs_lseek(ppu_context* ctx)
         case CELL_FS_SEEK_CUR: origin = SEEK_CUR; break;
         case CELL_FS_SEEK_END: origin = SEEK_END; break;
         default: return (int64_t)(int32_t)CELL_EINVAL;
+    }
+
+    if (f->iso_handle > 0) {
+        int64_t pos = ps3_iso_lseek(f->iso_handle, offset, origin);
+        if (pos < 0) pos = 0;
+        if (pos_addr != 0) write_be64(pos_addr, (uint64_t)pos);
+        return CELL_OK;
     }
 
 #ifdef _WIN32
@@ -680,6 +726,22 @@ int64_t sys_fs_stat(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_EINVAL;
 
     const char* ps3_path = (const char*)vm_to_host(path_addr);
+    {
+        uint64_t isz = 0; int idir = 0;
+        if (ps3_iso_stat(ps3_path, &isz, &idir) == 0) {
+            uint32_t mode = CELL_FS_S_IRUSR | CELL_FS_S_IRGRP | CELL_FS_S_IROTH |
+                            (idir ? (CELL_FS_S_IFDIR | CELL_FS_S_IXUSR) : CELL_FS_S_IFREG);
+            write_be32(stat_addr + 0x00, mode);
+            write_be32(stat_addr + 0x04, 0);
+            write_be32(stat_addr + 0x08, 0);
+            write_be64(stat_addr + 0x0C, 0);
+            write_be64(stat_addr + 0x14, 0);
+            write_be64(stat_addr + 0x1C, 0);
+            write_be64(stat_addr + 0x24, isz);
+            write_be64(stat_addr + 0x2C, 4096ULL);
+            return CELL_OK;
+        }
+    }
     char host_path[1024];
     sys_fs_translate_path(ps3_path, host_path, sizeof(host_path));
 
@@ -713,8 +775,24 @@ int64_t sys_fs_fstat(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_EBADF;
 
     sys_fs_fd_info* f = &g_sys_fs_fds[slot];
-    if (!f->active || !f->fp)
+    if (!f->active || (!f->fp && f->iso_handle <= 0))
         return (int64_t)(int32_t)CELL_EBADF;
+
+    if (f->iso_handle > 0) {
+        uint64_t isz = 0;
+        if (ps3_iso_fstat(f->iso_handle, &isz) != 0)
+            return (int64_t)(int32_t)CELL_EBADF;
+        uint32_t mode = CELL_FS_S_IRUSR | CELL_FS_S_IRGRP | CELL_FS_S_IROTH | CELL_FS_S_IFREG;
+        write_be32(stat_addr + 0x00, mode);
+        write_be32(stat_addr + 0x04, 0);
+        write_be32(stat_addr + 0x08, 0);
+        write_be64(stat_addr + 0x0C, 0);
+        write_be64(stat_addr + 0x14, 0);
+        write_be64(stat_addr + 0x1C, 0);
+        write_be64(stat_addr + 0x24, isz);
+        write_be64(stat_addr + 0x2C, 4096ULL);
+        return CELL_OK;
+    }
 
     struct stat st;
 #ifdef _WIN32

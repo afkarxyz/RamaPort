@@ -311,6 +311,119 @@ static const IsoNode* iso_lookup_guest(const char* gpath) {
     }
     return nullptr;
 }
+
+/* ---- C bridge so lv2 sys_fs.c can stream directly from $PS3_ISO_PATH ---- */
+struct IsoSysHandle {
+    bool active = false;
+    FILE* f = nullptr;
+    uint64_t base_off = 0;
+    uint64_t size = 0;
+    uint64_t pos = 0;
+    const std::vector<IsoExtent>* extents = nullptr;
+};
+static IsoSysHandle g_iso_sys[64];
+static std::mutex g_iso_sys_mu;
+
+extern "C" int ps3_iso_open(const char* gpath, int* out_handle) {
+    if (!gpath || !out_handle) return -1;
+    if (!iso_vfs_init()) return -1;
+    if (strncmp(gpath, "/dev_bdvd", 9) != 0 && strncmp(gpath, "/app_home", 9) != 0) return -1;
+    const IsoNode* node = iso_lookup_guest(gpath);
+    if (!node) return -1;
+    if (node->is_dir) return 1; /* EISDIR */
+    FILE* f = fopen(g_iso_path.c_str(), "rb");
+    if (!f) return -1;
+    std::lock_guard<std::mutex> lk(g_iso_sys_mu);
+    for (int i = 0; i < 64; i++) {
+        if (!g_iso_sys[i].active) {
+            g_iso_sys[i].active = true;
+            g_iso_sys[i].f = f;
+            g_iso_sys[i].base_off = node->offset;
+            g_iso_sys[i].size = node->size;
+            g_iso_sys[i].pos = 0;
+            g_iso_sys[i].extents = &node->extents;
+            *out_handle = i + 1;
+            return 0;
+        }
+    }
+    fclose(f);
+    return -1;
+}
+
+extern "C" size_t ps3_iso_read(int handle, void* dst, size_t size) {
+    int idx = handle - 1;
+    if (idx < 0 || idx >= 64 || !g_iso_sys[idx].active || !g_iso_sys[idx].f) return 0;
+    IsoSysHandle& h = g_iso_sys[idx];
+    uint64_t rem = h.pos < h.size ? (h.size - h.pos) : 0;
+    uint64_t nbytes = size;
+    if (nbytes > rem) nbytes = rem;
+    if (nbytes == 0) return 0;
+    size_t total = 0;
+    if (h.extents && h.extents->size() > 1) {
+        uint64_t cur = h.pos, left = nbytes, e_start = 0;
+        for (const auto& ex : *h.extents) {
+            uint64_t e_end = e_start + ex.size;
+            if (cur < e_end && left > 0) {
+                uint64_t in_ex = cur - e_start;
+                uint64_t take = ex.size - in_ex;
+                if (take > left) take = left;
+                iso_seek64(h.f, (int64_t)(ex.offset + in_ex), SEEK_SET);
+                size_t got = fread((uint8_t*)dst + total, 1, (size_t)take, h.f);
+                total += got;
+                cur += got;
+                left -= got;
+                if (got < take) break;
+            }
+            e_start = e_end;
+        }
+    } else {
+        iso_seek64(h.f, (int64_t)(h.base_off + h.pos), SEEK_SET);
+        total = fread(dst, 1, (size_t)nbytes, h.f);
+    }
+    h.pos += total;
+    return total;
+}
+
+extern "C" int64_t ps3_iso_lseek(int handle, int64_t offset, int origin) {
+    int idx = handle - 1;
+    if (idx < 0 || idx >= 64 || !g_iso_sys[idx].active) return -1;
+    IsoSysHandle& h = g_iso_sys[idx];
+    int64_t np = (int64_t)h.pos;
+    if (origin == SEEK_SET) np = offset;
+    else if (origin == SEEK_CUR) np = (int64_t)h.pos + offset;
+    else if (origin == SEEK_END) np = (int64_t)h.size + offset;
+    if (np < 0) np = 0;
+    if ((uint64_t)np > h.size) np = (int64_t)h.size;
+    h.pos = (uint64_t)np;
+    return np;
+}
+
+extern "C" int ps3_iso_fstat(int handle, uint64_t* out_size) {
+    int idx = handle - 1;
+    if (idx < 0 || idx >= 64 || !g_iso_sys[idx].active) return -1;
+    if (out_size) *out_size = g_iso_sys[idx].size;
+    return 0;
+}
+
+extern "C" int ps3_iso_stat(const char* gpath, uint64_t* out_size, int* out_is_dir) {
+    if (!gpath || !iso_vfs_init()) return -1;
+    if (strncmp(gpath, "/dev_bdvd", 9) != 0 && strncmp(gpath, "/app_home", 9) != 0) return -1;
+    const IsoNode* node = iso_lookup_guest(gpath);
+    if (!node) return -1;
+    if (out_size) *out_size = node->size;
+    if (out_is_dir) *out_is_dir = node->is_dir ? 1 : 0;
+    return 0;
+}
+
+extern "C" void ps3_iso_close(int handle) {
+    int idx = handle - 1;
+    if (idx < 0 || idx >= 64) return;
+    std::lock_guard<std::mutex> lk(g_iso_sys_mu);
+    if (g_iso_sys[idx].active) {
+        if (g_iso_sys[idx].f) fclose(g_iso_sys[idx].f);
+        g_iso_sys[idx] = {};
+    }
+}
 /* Story-cutscene movies currently open (inFamous: movies/cutscene/*.bik other than the startup splash/logo
  * videos). The file stays open for exactly as long as the movie plays; rsx_ui_overlay.c hides the pause
  * watermark while this is non-zero, so it shows in menus and startup videos but not in cutscenes. */

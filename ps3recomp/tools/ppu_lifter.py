@@ -2728,7 +2728,56 @@ class PPULifter:
                     f"uint8_t* b=(uint8_t*)&ctx->vr[{vb}]; "
                     f"for(int i=0;i<16;i++) d[i]=a[i]==b[i]?0xFFu:0u; }}")
 
+        # Saturating pack (AltiVec PEM, big-endian lanes, alias-safe via temp buffer)
+        if mn == "vpkswss":
+            vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
+            return (f"{{ uint32_t a[4],b[4]; ppu_vldu4(&ctx->vr[{va}],a); ppu_vldu4(&ctx->vr[{vb}],b); "
+                    f"uint8_t r[16]; "
+                    f"for(int i=0;i<4;i++){{ int32_t v=(int32_t)a[i]; int16_t h=(int16_t)(v>32767?32767:v<-32768?-32768:v); r[2*i]=(uint8_t)((uint16_t)h>>8); r[2*i+1]=(uint8_t)h; }} "
+                    f"for(int i=0;i<4;i++){{ int32_t v=(int32_t)b[i]; int16_t h=(int16_t)(v>32767?32767:v<-32768?-32768:v); r[8+2*i]=(uint8_t)((uint16_t)h>>8); r[8+2*i+1]=(uint8_t)h; }} "
+                    f"memcpy(&ctx->vr[{vd}], r, 16); }}")
+        if mn == "vpkswus":
+            vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
+            return (f"{{ uint32_t a[4],b[4]; ppu_vldu4(&ctx->vr[{va}],a); ppu_vldu4(&ctx->vr[{vb}],b); "
+                    f"uint8_t r[16]; "
+                    f"for(int i=0;i<4;i++){{ int32_t v=(int32_t)a[i]; uint16_t h=(uint16_t)(v>65535?65535:v<0?0:v); r[2*i]=(uint8_t)(h>>8); r[2*i+1]=(uint8_t)h; }} "
+                    f"for(int i=0;i<4;i++){{ int32_t v=(int32_t)b[i]; uint16_t h=(uint16_t)(v>65535?65535:v<0?0:v); r[8+2*i]=(uint8_t)(h>>8); r[8+2*i+1]=(uint8_t)h; }} "
+                    f"memcpy(&ctx->vr[{vd}], r, 16); }}")
+        if mn == "vpkuwus":
+            vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
+            return (f"{{ uint32_t a[4],b[4]; ppu_vldu4(&ctx->vr[{va}],a); ppu_vldu4(&ctx->vr[{vb}],b); "
+                    f"uint8_t r[16]; "
+                    f"for(int i=0;i<4;i++){{ uint16_t h=(uint16_t)(a[i]>65535u?65535u:a[i]); r[2*i]=(uint8_t)(h>>8); r[2*i+1]=(uint8_t)h; }} "
+                    f"for(int i=0;i<4;i++){{ uint16_t h=(uint16_t)(b[i]>65535u?65535u:b[i]); r[8+2*i]=(uint8_t)(h>>8); r[8+2*i+1]=(uint8_t)h; }} "
+                    f"memcpy(&ctx->vr[{vd}], r, 16); }}")
+        if mn == "vpkshss":
+            vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
+            return (f"{{ const uint8_t* a=(const uint8_t*)&ctx->vr[{va}]; const uint8_t* b=(const uint8_t*)&ctx->vr[{vb}]; "
+                    f"uint8_t r[16]; "
+                    f"for(int i=0;i<8;i++){{ int16_t v=(int16_t)((a[2*i]<<8)|a[2*i+1]); r[i]=(uint8_t)(int8_t)(v>127?127:v<-128?-128:v); }} "
+                    f"for(int i=0;i<8;i++){{ int16_t v=(int16_t)((b[2*i]<<8)|b[2*i+1]); r[8+i]=(uint8_t)(int8_t)(v>127?127:v<-128?-128:v); }} "
+                    f"memcpy(&ctx->vr[{vd}], r, 16); }}")
+        if mn == "vpkshus":
+            vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
+            return (f"{{ const uint8_t* a=(const uint8_t*)&ctx->vr[{va}]; const uint8_t* b=(const uint8_t*)&ctx->vr[{vb}]; "
+                    f"uint8_t r[16]; "
+                    f"for(int i=0;i<8;i++){{ int16_t v=(int16_t)((a[2*i]<<8)|a[2*i+1]); r[i]=(uint8_t)(v>255?255:v<0?0:v); }} "
+                    f"for(int i=0;i<8;i++){{ int16_t v=(int16_t)((b[2*i]<<8)|b[2*i+1]); r[8+i]=(uint8_t)(v>255?255:v<0?0:v); }} "
+                    f"memcpy(&ctx->vr[{vd}], r, 16); }}")
+        if mn == "vpkuhus":
+            vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
+            return (f"{{ const uint8_t* a=(const uint8_t*)&ctx->vr[{va}]; const uint8_t* b=(const uint8_t*)&ctx->vr[{vb}]; "
+                    f"uint8_t r[16]; "
+                    f"for(int i=0;i<8;i++){{ uint16_t v=(uint16_t)((a[2*i]<<8)|a[2*i+1]); r[i]=(uint8_t)(v>255u?255u:v); }} "
+                    f"for(int i=0;i<8;i++){{ uint16_t v=(uint16_t)((b[2*i]<<8)|b[2*i+1]); r[8+i]=(uint8_t)(v>255u?255u:v); }} "
+                    f"memcpy(&ctx->vr[{vd}], r, 16); }}")
+
         # Saturating add
+        if mn == "vaddubs":
+            vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
+            return (f"{{ uint8_t* d=(uint8_t*)&ctx->vr[{vd}]; uint8_t* a=(uint8_t*)&ctx->vr[{va}]; "
+                    f"uint8_t* b=(uint8_t*)&ctx->vr[{vb}]; "
+                    f"for(int i=0;i<16;i++){{uint32_t r=(uint32_t)a[i]+(uint32_t)b[i]; d[i]=(uint8_t)(r>255u?255u:r);}} }}")
         if mn == "vaddsbs":
             vd, va, vb = int(ops[0][1:]), int(ops[1][1:]), int(ops[2][1:])
             return (f"{{ int8_t* d=(int8_t*)&ctx->vr[{vd}]; int8_t* a=(int8_t*)&ctx->vr[{va}]; "

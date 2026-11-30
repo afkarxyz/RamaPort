@@ -304,6 +304,7 @@ impl App {
         let mut cmd = Command::new(&game_exe);
         cmd.arg(&eboot_elf)
             .env("PS3_VFS_ROOT", &vfs_root)
+            .env("PS3_VERBOSE", "0")
             .env("RAMAPORT_WIDTH", w)
             .env("RAMAPORT_HEIGHT", h)
             .env("RAMAPORT_MODE", &self.settings.mode)

@@ -5073,6 +5073,7 @@ enum {
 static struct {
     u32 jc_ea;        /* CellSpursJobChain EA (0 = free) */
     u32 entry_ea;     /* first command word EA */
+    u32 cur_pc;       /* suspended PC (resumed on next RunJobChain after END) */
     u16 size_desc;
     u16 max_grab;
     int run_count;
@@ -5140,6 +5141,7 @@ static s32 jc_register(u32 jc_ea, u32 entry_ea, u16 size_desc, u16 max_grab,
         if (!s_jobchains[i].jc_ea || s_jobchains[i].jc_ea == jc_ea) {
             s_jobchains[i].jc_ea     = jc_ea;
             s_jobchains[i].entry_ea  = entry_ea;
+            s_jobchains[i].cur_pc    = entry_ea;
             s_jobchains[i].size_desc = size_desc;
             s_jobchains[i].max_grab  = max_grab;
             s_jobchains[i].run_count = 0;
@@ -5490,9 +5492,15 @@ static void jc_signal_done(u32 jc_ea)
     }
 }
 
-static void jc_execute(u32 entry_ea, u32 jc_ea, u32 size_desc)
+static void jc_execute(u32 entry_ea, u32* cur_pc_io, u32 jc_ea, u32 size_desc)
 {
-    u32 pc = entry_ea, ret_pc = 0;
+    /* Per PS3 SPURS spec, END (0x7F) suspends the job chain at its current PC;
+     * the PPU appends new jobs by overwriting that END word and calling
+     * cellSpursRunJobChain. Resume from *cur_pc_io if it was overwritten;
+     * otherwise (static chain reused from entry_ea) restart at entry_ea. */
+    u32 pc = (cur_pc_io && *cur_pc_io && (vm_read64(*cur_pc_io) & 127ull) != (7ull | (15ull << 3)))
+             ? *cur_pc_io : entry_ea;
+    u32 ret_pc = 0;
     int jobs = 0;
     /* Bound IDLE steps, not total steps. A SPURS job chain is frequently a
      * SERVICE LOOP -- guard, job, sync, next, repeat -- and is meant to run for
@@ -5525,7 +5533,9 @@ static void jc_execute(u32 entry_ea, u32 jc_ea, u32 size_desc)
         if (op == 4) { ret_pc = pc + 8; pc = (u32)(cmd & ~7ull); continue; }  /* CALL */
         if (op == 7) {
             if (ext == (7 | (15 << 3))) {                     /* END */
-                printf("[cellSpurs] chain 0x%08X: END after %d job(s)\n", jc_ea, jobs);
+                if (cur_pc_io) *cur_pc_io = pc;
+                { static int _en = 0; if (_en < 16 && _en++ < 16)
+                    printf("[cellSpurs] chain 0x%08X: END at 0x%08X after %d job(s)\n", jc_ea, pc, jobs); }
                 if (jobs) jc_signal_done(jc_ea);
                 return;
             }
@@ -5534,13 +5544,14 @@ static void jc_execute(u32 entry_ea, u32 jc_ea, u32 size_desc)
                 pc = ret_pc; ret_pc = 0; continue;
             }
             if (ext == (7 | (0 << 3))) {                      /* ABORT */
+                if (cur_pc_io) *cur_pc_io = entry_ea;
                 printf("[cellSpurs] chain 0x%08X: ABORT\n", jc_ea);
                 return;
             }
         }
         if (op == 7 && ext == (7 | (1 << 3))) {           /* GUARD */
             u32 g_ea = (u32)(cmd & ~127ull);
-            if (!jg_wait(g_ea)) return;                  /* still closed */
+            if (!jg_wait(g_ea)) { if (cur_pc_io) *cur_pc_io = pc; return; } /* still closed */
             pc += 8; continue;
         }
         /* NOP(0) / SYNC+LWSYNC(2, one virtual SPU: nothing to wait for) /
@@ -5562,9 +5573,18 @@ static DWORD WINAPI jc_thread(LPVOID p)
      * Confirms timing-vs-never before committing to the async rewrite. */
     { const char* d = getenv("SPURS_JC_DELAY");
       if (d && *d) Sleep((unsigned)atoi(d)); }
-    jc_execute(s_jobchains[slot].entry_ea, s_jobchains[slot].jc_ea,
-               s_jobchains[slot].size_desc);
-    s_jobchains[slot].running = 0;
+    for (;;) {
+        jc_execute(s_jobchains[slot].entry_ea, &s_jobchains[slot].cur_pc,
+                   s_jobchains[slot].jc_ea, s_jobchains[slot].size_desc);
+        _InterlockedExchange(&s_jobchains[slot].running, 0);
+        /* Re-check in case PPU appended more jobs right before we cleared running. */
+        u32 cpc = s_jobchains[slot].cur_pc;
+        if (cpc && (vm_read64(cpc) & 127ull) != (7ull | (15ull << 3)) &&
+            _InterlockedCompareExchange(&s_jobchains[slot].running, 1, 0) == 0) {
+            continue;
+        }
+        break;
+    }
     /* Tell the application the chain is done. Without this the walk finishes
      * in silence and a thread waiting on the attached queue never runs again. */
     jc_signal_done(s_jobchains[slot].jc_ea);

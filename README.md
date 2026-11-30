@@ -9,7 +9,7 @@ An unofficial native Windows x64 port of *Cars: Race-O-Rama* (PS3).
 
 [**Download for Windows (Latest)**](https://github.com/afkarxyz/RamaPort/releases/latest)
 
-> Bring your own PS3 game dump. RamaPort supports the US (**BLUS30319**) and European (**BLES00620**) discs. *Cars: Race-O-Rama* and its characters belong to their respective owners.
+> **No game dump is included.** You need a dump of your own *Cars: Race-O-Rama* PS3 disc. RamaPort has been tested with the US (**BLUS30319**) and European (**BLES00620**) editions, both at app version 01.00. This project is not affiliated with or endorsed by Disney/Pixar, THQ, Incinerator Studios, or Sony Interactive Entertainment. All trademarks belong to their respective owners.
 
 ![RamaPort launcher showing the Garage](docs/images/ramaport/RamaPort-Launcher.png)
 

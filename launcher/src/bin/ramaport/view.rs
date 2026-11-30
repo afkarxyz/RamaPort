@@ -67,32 +67,33 @@ const XBOX_ART: [&[u8]; 15] = [
     pad_art!("xbox", "xbox_dpad_right"),
 ];
 
-/// Indexes into the pad art, in `DUALSHOCK_ART` / `XBOX_ART` order.
-const R2: usize = 0;
-const L2: usize = 1;
-const CIRCLE: usize = 4;
-const START: usize = 5;
-const TRIANGLE: usize = 6;
-const L1: usize = 7;
-const R1: usize = 8;
-const L3: usize = 9;
-const R3: usize = 10;
+/// Remappable controller actions in `DUALSHOCK_ART` / `XBOX_ART` order.
+const PAD_ACTIONS: [(&str, &str); 15] = [
+    ("Accelerate", "W / Up"),
+    ("Brake / Reverse", "S / Down"),
+    ("Handbrake / Cancel", "Q"),
+    ("Confirm / Jump", "E"),
+    ("Boost / Nitro", "Shift / Space"),
+    ("Pause Menu", "Esc / Enter"),
+    ("Horn / Taunt", "H"),
+    ("Powerslide / Drift", "Left Ctrl"),
+    ("Jump / Hop", "R"),
+    ("Look Back", "C"),
+    ("Camera / Tricks", "V"),
+    ("Menu Up", "Up"),
+    ("Menu Down", "Down"),
+    ("Menu Left", "Left"),
+    ("Menu Right", "Right"),
+];
 
-/// The game's fixed bindings: action, keyboard, then the PlayStation and Xbox art and labels.
-/// RamaPort's runtime has no remapping, so these are read-only.
-const CONTROL_ROWS: &[(&str, &str, Option<usize>, &str, &str)] = &[
-    ("Accelerate", "W / Up", Some(R2), "R2 / Cross", "RT / A"),
-    ("Brake / Reverse", "S / Down", Some(L2), "L2 / Square", "LT / X"),
-    ("Boost / Nitro", "Shift / Space", Some(CIRCLE), "Circle", "B"),
-    ("Powerslide / Drift", "Left Ctrl", Some(L1), "L1", "LB"),
-    ("Jump / Hop", "E", Some(R1), "R1 / Cross", "RB / A"),
-    ("Air Tricks / Tilt", "Arrow Keys", Some(R3), "Right Stick", "Right Stick"),
-    ("Horn / Taunt", "H", Some(TRIANGLE), "Triangle", "Y"),
-    ("Look Back", "C", Some(L3), "L3 / R3", "LS / RS"),
-    ("Reset Car", "R", None, "Select", "View / Back"),
-    ("Pause Menu", "Esc / Enter", Some(START), "Start", "Menu / Start"),
-    ("Performance HUD", "F1", None, "—", "—"),
-    ("Toggle Fullscreen", "Alt + Enter", None, "—", "—"),
+const DUALSHOCK_LABELS: [&str; 15] = [
+    "R2", "L2", "Square", "Cross", "Circle", "Options", "Triangle", "L1", "R1", "L3", "R3",
+    "D-Pad Up", "D-Pad Down", "D-Pad Left", "D-Pad Right",
+];
+
+const XBOX_LABELS: [&str; 15] = [
+    "RT", "LT", "X", "A", "B", "Menu", "Y", "LB", "RB", "LS", "RS", "D-Pad Up", "D-Pad Down",
+    "D-Pad Left", "D-Pad Right",
 ];
 
 const COFFEE_URL: &str = "https://afkarxyz.gumroad.com/coffee";
@@ -278,7 +279,7 @@ pub fn view(app: &App, _: &mut Cx<App>) -> El {
         Page::Garage => garage(app, kit),
         Page::Saves => saves(app, kit),
         Page::Settings => settings(app, kit, &mut overlays),
-        Page::Controls => controls(app, kit),
+        Page::Controls => controls(app, kit, &mut overlays),
         Page::Trophies => trophies(app, kit),
     };
     let mut shell = col()
@@ -1060,8 +1061,27 @@ fn pad_cell(kit: &Kit, image: Option<&Image>, label: &str) -> El {
     row().gap(7.0).center_y().child(art(image, 21.0, 21.0)).child(body(kit, label))
 }
 
-fn controls(app: &App, kit: &Kit) -> El {
+fn controls(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
+    let active = !busy(app);
     let assets = app.assets.as_ref();
+    let actions = row()
+        .gap(8.0)
+        .child(action(
+            kit,
+            "reset-controls",
+            "Restore Defaults",
+            &icons::RESET,
+            active.then(|| press(|app| app.reset_controls())),
+            ButtonVariant::Neutral,
+        ))
+        .child(action(
+            kit,
+            "save-controls",
+            "Save Controls",
+            &icons::SAVE,
+            active.then(|| press(|app| app.save_settings())),
+            ButtonVariant::Contrast,
+        ));
     let headings = control_columns(
         medium(kit, "Action"),
         medium(kit, "Keyboard"),
@@ -1077,21 +1097,49 @@ fn controls(app: &App, kit: &Kit) -> El {
         pad_cell(kit, assets.map(|a| &a.dualshock_stick), "Left Stick"),
         pad_cell(kit, assets.map(|a| &a.xbox_stick), "Left Stick"),
     );
+    let ds_options: Vec<String> = DUALSHOCK_LABELS.iter().map(|s| (*s).to_owned()).collect();
     let mut list = col().w_full().child(steer);
-    for (index, (name, key, glyph, playstation, xbox)) in CONTROL_ROWS.iter().enumerate() {
-        let dualshock = glyph.and_then(|i| assets.map(|a| &a.dualshock[i]));
-        let xbox_art = glyph.and_then(|i| assets.map(|a| &a.xbox[i]));
+    for (index, (name, key)) in PAD_ACTIONS.iter().enumerate() {
+        let mapped = app.settings.pad_map[index].min(14);
+        let dualshock = assets.map(|a| &a.dualshock[mapped]);
+        let xbox_art = assets.map(|a| &a.xbox[mapped]);
+        let toggle_key = format!("pad-btn-{index}");
+        let open = app.menu.as_deref() == Some(toggle_key.as_str());
+        let tk = toggle_key.clone();
+        let select = ui::select(
+            kit,
+            &toggle_key,
+            name,
+            DUALSHOCK_LABELS[mapped],
+            &ds_options,
+            147.0,
+            147.0,
+            Placement::BottomStart,
+            !active,
+            open,
+            move |app: &mut App| {
+                app.menu = (app.menu.as_ref() != Some(&tk)).then(|| tk.clone());
+            },
+            |app: &mut App| app.menu = None,
+            move |app: &mut App, chosen: &str, _| {
+                if let Some(target) = DUALSHOCK_LABELS.iter().position(|&l| l == chosen) {
+                    app.remap_pad(index, target);
+                }
+                app.menu = None;
+            },
+            overlays,
+        );
         list = list.child(
             control_columns(
                 body(kit, *name),
                 body(kit, *key),
-                pad_cell(kit, dualshock, playstation),
-                pad_cell(kit, xbox_art, xbox),
+                row().gap(7.0).center_y().child(art(dualshock, 21.0, 21.0)).child(select),
+                pad_cell(kit, xbox_art, XBOX_LABELS[mapped]),
             )
             .key(format!("control-{index}")),
         );
     }
-    page_frame(kit, "controls-page", "Controls", "", row())
+    page_frame(kit, "controls-page", "Controls", "", actions)
         .child(headings)
         .child(scroll(kit, "controls-scroll", list.pr(14.0)))
 }

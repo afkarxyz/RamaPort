@@ -1700,7 +1700,43 @@ skip_inject: ;
     /* Held buttons plus anything pressed since the last delivered packet. The
      * latch is only consumed when this packet is actually delivered (len > 0,
      * see emit), so a press is never eaten by a len = 0 read. */
-    u16 eff_btns = (u16)(hs->buttons | (pad_gate_block ? 0 : (u16)s_latch[port_no]));
+    /* RAMAPORT_PAD_REMAP="v:p,..." remaps virtual PS3 button bit v (0..15) to read
+     * physical host button bit p (0..15), including analog trigger values for L2(8)/R2(9). */
+    static int s_remap_init = 0;
+    static int s_remap_active = 0;
+    static u8  s_remap[16];
+    if (!s_remap_init) {
+        s_remap_init = 1;
+        for (int i = 0; i < 16; i++) s_remap[i] = (u8)i;
+        const char* re = getenv("RAMAPORT_PAD_REMAP");
+        if (re && *re) {
+            const char* p = re;
+            while (*p) {
+                char* end = NULL;
+                long v = strtol(p, &end, 10);
+                if (!end || *end != ':') break;
+                p = end + 1;
+                long ph = strtol(p, &end, 10);
+                if (v >= 0 && v < 16 && ph >= 0 && ph < 16) {
+                    s_remap[v] = (u8)ph;
+                    if (v != ph) s_remap_active = 1;
+                }
+                p = end ? end : p;
+                while (*p == ',' || *p == ' ') p++;
+            }
+            if (s_remap_active)
+                printf("[cellPad] RAMAPORT_PAD_REMAP active (%s)\n", re);
+        }
+    }
+    u16 eff_raw = (u16)(hs->buttons | (pad_gate_block ? 0 : (u16)s_latch[port_no]));
+    u16 eff_btns = eff_raw;
+    if (s_remap_active) {
+        u16 mapped = 0;
+        for (int v = 0; v < 16; v++) {
+            if ((eff_raw >> s_remap[v]) & 1u) mapped |= (u16)(1u << v);
+        }
+        eff_btns = mapped;
+    }
     data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] = (u16)(eff_btns & 0xFF);
     data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] = (u16)((eff_btns >> 8) & 0xFF);
     { static int said = 0;
@@ -1894,18 +1930,39 @@ skip_inject: ;
 
     /* Pressure-sensitive buttons (only meaningful if PRESS_ON) */
     if (setting & CELL_PAD_SETTING_PRESS_ON) {
-        data->button[CELL_PAD_BTN_OFFSET_PRESS_RIGHT]    = hs->press_right;
-        data->button[CELL_PAD_BTN_OFFSET_PRESS_LEFT]     = hs->press_left;
-        data->button[CELL_PAD_BTN_OFFSET_PRESS_UP]       = hs->press_up;
-        data->button[CELL_PAD_BTN_OFFSET_PRESS_DOWN]     = hs->press_down;
-        data->button[CELL_PAD_BTN_OFFSET_PRESS_TRIANGLE] = hs->press_triangle;
-        data->button[CELL_PAD_BTN_OFFSET_PRESS_CIRCLE]   = hs->press_circle;
-        data->button[CELL_PAD_BTN_OFFSET_PRESS_CROSS]    = hs->press_cross;
-        data->button[CELL_PAD_BTN_OFFSET_PRESS_SQUARE]   = hs->press_square;
-        data->button[CELL_PAD_BTN_OFFSET_PRESS_L1]       = hs->press_l1;
-        data->button[CELL_PAD_BTN_OFFSET_PRESS_R1]       = hs->press_r1;
-        data->button[CELL_PAD_BTN_OFFSET_PRESS_L2]       = hs->trigger_l2;
-        data->button[CELL_PAD_BTN_OFFSET_PRESS_R2]       = hs->trigger_r2;
+        if (s_remap_active) {
+            u8 phys_press[16] = {
+                0, 0, 0, 0,
+                hs->press_up, hs->press_right, hs->press_down, hs->press_left,
+                hs->trigger_l2, hs->trigger_r2, hs->press_l1, hs->press_r1,
+                hs->press_triangle, hs->press_circle, hs->press_cross, hs->press_square,
+            };
+            data->button[CELL_PAD_BTN_OFFSET_PRESS_RIGHT]    = phys_press[s_remap[5]];
+            data->button[CELL_PAD_BTN_OFFSET_PRESS_LEFT]     = phys_press[s_remap[7]];
+            data->button[CELL_PAD_BTN_OFFSET_PRESS_UP]       = phys_press[s_remap[4]];
+            data->button[CELL_PAD_BTN_OFFSET_PRESS_DOWN]     = phys_press[s_remap[6]];
+            data->button[CELL_PAD_BTN_OFFSET_PRESS_TRIANGLE] = phys_press[s_remap[12]];
+            data->button[CELL_PAD_BTN_OFFSET_PRESS_CIRCLE]   = phys_press[s_remap[13]];
+            data->button[CELL_PAD_BTN_OFFSET_PRESS_CROSS]    = phys_press[s_remap[14]];
+            data->button[CELL_PAD_BTN_OFFSET_PRESS_SQUARE]   = phys_press[s_remap[15]];
+            data->button[CELL_PAD_BTN_OFFSET_PRESS_L1]       = phys_press[s_remap[10]];
+            data->button[CELL_PAD_BTN_OFFSET_PRESS_R1]       = phys_press[s_remap[11]];
+            data->button[CELL_PAD_BTN_OFFSET_PRESS_L2]       = phys_press[s_remap[8]];
+            data->button[CELL_PAD_BTN_OFFSET_PRESS_R2]       = phys_press[s_remap[9]];
+        } else {
+            data->button[CELL_PAD_BTN_OFFSET_PRESS_RIGHT]    = hs->press_right;
+            data->button[CELL_PAD_BTN_OFFSET_PRESS_LEFT]     = hs->press_left;
+            data->button[CELL_PAD_BTN_OFFSET_PRESS_UP]       = hs->press_up;
+            data->button[CELL_PAD_BTN_OFFSET_PRESS_DOWN]     = hs->press_down;
+            data->button[CELL_PAD_BTN_OFFSET_PRESS_TRIANGLE] = hs->press_triangle;
+            data->button[CELL_PAD_BTN_OFFSET_PRESS_CIRCLE]   = hs->press_circle;
+            data->button[CELL_PAD_BTN_OFFSET_PRESS_CROSS]    = hs->press_cross;
+            data->button[CELL_PAD_BTN_OFFSET_PRESS_SQUARE]   = hs->press_square;
+            data->button[CELL_PAD_BTN_OFFSET_PRESS_L1]       = hs->press_l1;
+            data->button[CELL_PAD_BTN_OFFSET_PRESS_R1]       = hs->press_r1;
+            data->button[CELL_PAD_BTN_OFFSET_PRESS_L2]       = hs->trigger_l2;
+            data->button[CELL_PAD_BTN_OFFSET_PRESS_R2]       = hs->trigger_r2;
+        }
         /* A button whose digital bit is set reads full pressure. Injected
          * input (PAD_FILE/PAD_SCRIPT/PAD_AUTOPRESS, keyboard) only sets the
          * digital bits, and the host values above zeroed any pressure it had

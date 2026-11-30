@@ -27,6 +27,10 @@ use crate::astryx::TableState;
 use crate::trophies::Trophy;
 use crate::updater::UpdateInfo;
 
+const DEFAULT_PAD_MAP: [usize; 15] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+/// PS3 digital bit index (0..15) for each of the 15 DualShock/Xbox buttons in `DUALSHOCK_ART` order.
+const PAD_BITS: [u8; 15] = [9, 8, 15, 14, 13, 3, 12, 10, 11, 1, 2, 4, 6, 7, 5];
+
 const SIZES: &[(&str, &str)] = &[
     ("1280x720", "1280 × 720 (720p)"),
     ("1600x900", "1600 × 900 (900p)"),
@@ -124,6 +128,7 @@ struct Settings {
     merge_port0: bool,
     slideshow_secs: String,
     save_slot: String,
+    pad_map: [usize; 15],
 }
 
 impl Default for Settings {
@@ -152,6 +157,7 @@ impl Default for Settings {
             merge_port0: true,
             slideshow_secs: "4".to_owned(),
             save_slot: "default".to_owned(),
+            pad_map: DEFAULT_PAD_MAP,
         }
     }
 }
@@ -197,6 +203,16 @@ impl Settings {
                         "merge_port0" => s.merge_port0 = as_bool(v),
                         "slideshow_secs" => s.slideshow_secs = v.to_owned(),
                         "save_slot" => s.save_slot = v.to_owned(),
+                        "pad_map" => {
+                            let parsed: Vec<usize> = v
+                                .split(',')
+                                .filter_map(|p| p.trim().parse::<usize>().ok())
+                                .filter(|&idx| idx < 15)
+                                .collect();
+                            if parsed.len() == 15 {
+                                s.pad_map.copy_from_slice(&parsed);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -210,8 +226,14 @@ impl Settings {
             fs::create_dir_all(p)?;
         }
         let b = |v: bool| if v { 1 } else { 0 };
+        let pad_map_str = self
+            .pad_map
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
         let body = format!(
-            "game_dir={}\nsize={}\nmode={}\nrate={}\nvsync={}\nrender_scale={}\naniso={}\nshadows={}\nhigh_lod={}\ndepth_blur={}\nmipmaps={}\nperf_hud={}\nskip_intro={}\nfov={}\nvibration={}\nvolume={}\ngpu_id={}\nmonitor={}\nlanguage={}\nkbm_input={}\nmerge_port0={}\nslideshow_secs={}\nsave_slot={}\n",
+            "game_dir={}\nsize={}\nmode={}\nrate={}\nvsync={}\nrender_scale={}\naniso={}\nshadows={}\nhigh_lod={}\ndepth_blur={}\nmipmaps={}\nperf_hud={}\nskip_intro={}\nfov={}\nvibration={}\nvolume={}\ngpu_id={}\nmonitor={}\nlanguage={}\nkbm_input={}\nmerge_port0={}\nslideshow_secs={}\nsave_slot={}\npad_map={}\n",
             self.game_dir,
             self.size,
             self.mode,
@@ -235,6 +257,7 @@ impl Settings {
             b(self.merge_port0),
             self.slideshow_secs,
             self.save_slot,
+            pad_map_str,
         );
         fs::write(path, body)
     }
@@ -544,6 +567,28 @@ impl App {
         self.schedule_backdrop_timer();
         self.status = "Ready to Play".to_owned();
         self.push_toast("Defaults Restored", None, false);
+    }
+
+    fn remap_pad(&mut self, slot: usize, target: usize) {
+        if slot >= 15 || target >= 15 {
+            return;
+        }
+        let prev = self.settings.pad_map[slot];
+        if prev == target {
+            return;
+        }
+        if let Some(other) = self.settings.pad_map.iter().position(|&v| v == target) {
+            self.settings.pad_map[other] = prev;
+        }
+        self.settings.pad_map[slot] = target;
+        self.dirty();
+    }
+
+    fn reset_controls(&mut self) {
+        self.settings.pad_map = DEFAULT_PAD_MAP;
+        let _ = self.settings.save(&self.settings_path);
+        self.status = "Ready to Play".to_owned();
+        self.push_toast("Controls Reset", None, false);
     }
 
     fn select_slot(&mut self, id: &str) {
@@ -958,6 +1003,19 @@ impl App {
         }
         if !self.settings.monitor.is_empty() {
             cmd.env("RAMAPORT_MONITOR", &self.settings.monitor);
+        }
+        if self.settings.pad_map != DEFAULT_PAD_MAP {
+            let remap: Vec<String> = self
+                .settings
+                .pad_map
+                .iter()
+                .enumerate()
+                .filter(|&(i, &phys)| i != phys)
+                .map(|(i, &phys)| format!("{}:{}", PAD_BITS[i], PAD_BITS[phys]))
+                .collect();
+            if !remap.is_empty() {
+                cmd.env("RAMAPORT_PAD_REMAP", remap.join(","));
+            }
         }
         if let Some(slot) = self.slots.iter().find(|s| s.id == self.settings.save_slot)
             && slot.id != "default"

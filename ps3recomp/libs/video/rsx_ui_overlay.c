@@ -343,6 +343,71 @@ static void rect(float x0, float y0, float x1, float y1, const float c0[4], cons
     float u = (s_wx + 0.5f) / s_aw, v = (s_wy + 0.5f) / s_ah;
     quad_uv(x0, y0, x1, y1, u, v, u, v, c0, c1, horiz);
 }
+static void tri_solid(float x0, float y0, float x1, float y1, float x2, float y2, const float c[4])
+{
+    if (s_nv + 3 > UIOV_MAX_VERTS) return;
+    float u = (s_wx + 0.5f) / s_aw, v = (s_wy + 0.5f) / s_ah;
+    UVert* o = s_v + s_nv;
+    o[0] = (UVert){ x0, y0, u, v, c[0], c[1], c[2], c[3] };
+    o[1] = (UVert){ x1, y1, u, v, c[0], c[1], c[2], c[3] };
+    o[2] = (UVert){ x2, y2, u, v, c[0], c[1], c[2], c[3] };
+    s_nv += 3;
+}
+static void rounded_rect_fill(float x0, float y0, float x1, float y1, float r, const float c[4])
+{
+    const int segs = 10;
+    float w = x1 - x0, h = y1 - y0;
+    if (r > w * 0.5f) r = w * 0.5f;
+    if (r > h * 0.5f) r = h * 0.5f;
+    float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f;
+    float px[44], py[44];
+    int n = 0;
+    /* Corners: TL, TR, BR, BL */
+    const float ccx[4] = { x0 + r, x1 - r, x1 - r, x0 + r };
+    const float ccy[4] = { y0 + r, y0 + r, y1 - r, y1 - r };
+    const float a0[4]  = { 3.14159265f, 4.71238898f, 0.0f, 1.57079633f };
+    for (int k = 0; k < 4; k++) {
+        for (int i = 0; i <= segs; i++) {
+            float a = a0[k] + (1.57079633f * (float)i) / (float)segs;
+            px[n] = ccx[k] + cosf(a) * r;
+            py[n] = ccy[k] + sinf(a) * r;
+            n++;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        int j = (i + 1) % n;
+        tri_solid(cx, cy, px[i], py[i], px[j], py[j], c);
+    }
+}
+static void rounded_rect_border(float x0, float y0, float x1, float y1, float r, float t, const float c[4])
+{
+    const int segs = 10;
+    float w = x1 - x0, h = y1 - y0;
+    if (r > w * 0.5f) r = w * 0.5f;
+    if (r > h * 0.5f) r = h * 0.5f;
+    float r_in = r - t; if (r_in < 0.0f) r_in = 0.0f;
+    float ox[44], oy[44], ix[44], iy[44];
+    int n = 0;
+    const float ccx[4] = { x0 + r, x1 - r, x1 - r, x0 + r };
+    const float ccy[4] = { y0 + r, y0 + r, y1 - r, y1 - r };
+    const float a0[4]  = { 3.14159265f, 4.71238898f, 0.0f, 1.57079633f };
+    for (int k = 0; k < 4; k++) {
+        for (int i = 0; i <= segs; i++) {
+            float a = a0[k] + (1.57079633f * (float)i) / (float)segs;
+            float ca = cosf(a), sa = sinf(a);
+            ox[n] = ccx[k] + ca * r;
+            oy[n] = ccy[k] + sa * r;
+            ix[n] = ccx[k] + ca * r_in;
+            iy[n] = ccy[k] + sa * r_in;
+            n++;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        int j = (i + 1) % n;
+        tri_solid(ox[i], oy[i], ox[j], oy[j], ix[i], iy[i], c);
+        tri_solid(ix[i], iy[i], ox[j], oy[j], ix[j], iy[j], c);
+    }
+}
 static void rgba(float o[4], float r, float g, float b, float a) { o[0] = r; o[1] = g; o[2] = b; o[3] = a; }
 
 static unsigned utf8_next(const unsigned char** p)
@@ -1134,25 +1199,22 @@ static void fps_build(void)
     }
     char t[64];
     snprintf(t, sizeof t, "%.0f FPS   %.1f ms   %s", s_fps_val, s_frame_ms, tier);
-    const float sz = 16.5f;
+    const float sz = 18.0f;
     const float tw = text_width(t, (int)strlen(t), sz);
-    const float pad_x = 16.0f, box_h = 34.0f, margin = 16.0f;
+    const float pad_x = 22.0f, box_h = 44.0f, margin = 16.0f, radius = 10.0f;
     const float box_w = tw + pad_x * 2.0f;
     const float x1 = s_vw - margin;
     const float x0 = x1 - box_w;
     const float y0 = margin;
     const float y1 = y0 + box_h;
     float bg[4], bd[4], fg[4];
-    rgba(bg, 0.05f, 0.055f, 0.065f, 0.82f);
-    rgba(bd, 0.85f, 0.88f, 0.92f, 0.28f);
-    rgba(fg, 0.92f, 0.94f, 0.96f, 0.96f);
-    /* Dark pill with subtle 1px border (PistonPort style) */
-    rect(x0, y0, x1, y1, bg, bg, 0);
-    rect(x0, y0, x1, y0 + 1.0f, bd, bd, 0);
-    rect(x0, y1 - 1.0f, x1, y1, bd, bd, 0);
-    rect(x0, y0, x0 + 1.0f, y1, bd, bd, 0);
-    rect(x1 - 1.0f, y0, x1, y1, bd, bd, 0);
-    text_draw(t, (int)strlen(t), x0 + pad_x, y0 + (box_h - sz) * 0.5f - 1.0f, sz, fg);
+    /* PistonPort-style rounded translucent dark-glass pill with subtle dark outline */
+    rgba(bg, 0.05f, 0.08f, 0.11f, 0.56f);
+    rgba(bd, 0.03f, 0.05f, 0.07f, 0.85f);
+    rgba(fg, 0.95f, 0.96f, 0.98f, 0.96f);
+    rounded_rect_fill(x0, y0, x1, y1, radius, bg);
+    rounded_rect_border(x0, y0, x1, y1, radius, 1.25f, bd);
+    text_draw(t, (int)strlen(t), x0 + pad_x, y0 + (box_h - sz) * 0.5f - 1.5f, sz, fg);
 }
 static void uiov_draw_list(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh);
 static void fps_only(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh, DXGI_FORMAT rtfmt)

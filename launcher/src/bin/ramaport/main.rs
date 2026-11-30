@@ -34,11 +34,39 @@ const SIZES: &[(&str, &str)] = &[
 const MODES: &[&str] = &["Windowed", "Borderless", "Fullscreen"];
 const RATES: &[&str] = &["30 FPS", "60 FPS", "120 FPS", "Unlimited"];
 const LANGUAGES: &[&str] = &["English", "French"];
+const RENDER_SCALES: &[(&str, &str)] = &[
+    ("auto", "Auto (Match Display)"),
+    ("1", "720p (1× Native)"),
+    ("1.5", "1080p (1.5×)"),
+    ("2", "1440p (2×)"),
+    ("2.5", "1800p (2.5×)"),
+    ("3", "2160p (3× 4K)"),
+];
+const ANISO_MODES: &[(&str, &str)] = &[
+    ("-1", "Game Default"),
+    ("0", "Bilinear"),
+    ("4", "4× Anisotropic"),
+    ("8", "8× Anisotropic"),
+    ("16", "16× Anisotropic"),
+];
+const SLIDESHOW_INTERVALS: &[(&str, &str)] = &[
+    ("0", "Off"),
+    ("4", "4 Seconds"),
+    ("8", "8 Seconds"),
+    ("15", "15 Seconds"),
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Garage,
     Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    Graphics,
+    Gameplay,
+    System,
 }
 
 #[derive(Clone)]
@@ -48,7 +76,15 @@ struct Settings {
     mode: String,
     rate: String,
     vsync: bool,
+    render_scale: String,
+    aniso: String,
+    shadows: bool,
+    mipmaps: bool,
+    perf_hud: bool,
     language: String,
+    kbm_input: bool,
+    merge_port0: bool,
+    slideshow_secs: String,
 }
 
 impl Default for Settings {
@@ -59,7 +95,15 @@ impl Default for Settings {
             mode: "Windowed".to_owned(),
             rate: "60 FPS".to_owned(),
             vsync: true,
+            render_scale: "auto".to_owned(),
+            aniso: "16".to_owned(),
+            shadows: true,
+            mipmaps: true,
+            perf_hud: true,
             language: "English".to_owned(),
+            kbm_input: false,
+            merge_port0: true,
+            slideshow_secs: "4".to_owned(),
         }
     }
 }
@@ -72,13 +116,22 @@ impl Settings {
                 if let Some((k, v)) = line.split_once('=') {
                     let k = k.trim();
                     let v = v.trim();
+                    let as_bool = |val: &str| val != "0" && !val.eq_ignore_ascii_case("false");
                     match k {
                         "game_dir" => s.game_dir = v.to_owned(),
                         "size" => s.size = v.to_owned(),
                         "mode" => s.mode = v.to_owned(),
                         "rate" => s.rate = v.to_owned(),
-                        "vsync" => s.vsync = v != "0" && !v.eq_ignore_ascii_case("false"),
+                        "vsync" => s.vsync = as_bool(v),
+                        "render_scale" => s.render_scale = v.to_owned(),
+                        "aniso" => s.aniso = v.to_owned(),
+                        "shadows" => s.shadows = as_bool(v),
+                        "mipmaps" => s.mipmaps = as_bool(v),
+                        "perf_hud" => s.perf_hud = as_bool(v),
                         "language" => s.language = v.to_owned(),
+                        "kbm_input" => s.kbm_input = as_bool(v),
+                        "merge_port0" => s.merge_port0 = as_bool(v),
+                        "slideshow_secs" => s.slideshow_secs = v.to_owned(),
                         _ => {}
                     }
                 }
@@ -91,14 +144,23 @@ impl Settings {
         if let Some(p) = path.parent() {
             fs::create_dir_all(p)?;
         }
+        let b = |v: bool| if v { 1 } else { 0 };
         let body = format!(
-            "game_dir={}\nsize={}\nmode={}\nrate={}\nvsync={}\nlanguage={}\n",
+            "game_dir={}\nsize={}\nmode={}\nrate={}\nvsync={}\nrender_scale={}\naniso={}\nshadows={}\nmipmaps={}\nperf_hud={}\nlanguage={}\nkbm_input={}\nmerge_port0={}\nslideshow_secs={}\n",
             self.game_dir,
             self.size,
             self.mode,
             self.rate,
-            if self.vsync { 1 } else { 0 },
-            self.language
+            b(self.vsync),
+            self.render_scale,
+            self.aniso,
+            b(self.shadows),
+            b(self.mipmaps),
+            b(self.perf_hud),
+            self.language,
+            b(self.kbm_input),
+            b(self.merge_port0),
+            self.slideshow_secs,
         );
         fs::write(path, body)
     }
@@ -116,6 +178,7 @@ struct App {
     backdrop_gen: u64,
     backdrop_timer_gen: u64,
     page: Page,
+    settings_tab: SettingsTab,
     settings: Settings,
     settings_path: PathBuf,
     source_edit: TextEdit,
@@ -158,6 +221,7 @@ impl App {
             backdrop_gen: 0,
             backdrop_timer_gen: 0,
             page: if smoke_page.as_deref() == Some("settings") { Page::Settings } else { Page::Garage },
+            settings_tab: SettingsTab::Graphics,
             settings,
             settings_path,
             source_edit,
@@ -247,8 +311,11 @@ impl App {
         let secs: u64 = std::env::var("RAMAPORT_BACKDROP_SECS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .filter(|&s| s >= 1)
+            .or_else(|| self.settings.slideshow_secs.parse().ok())
             .unwrap_or(4);
+        if secs == 0 {
+            return;
+        }
         thread::spawn(move || {
             thread::sleep(Duration::from_secs(secs));
             handle.update(move |app, tx| {
@@ -405,6 +472,7 @@ impl App {
             .env("PS3_VFS_ROOT", &vfs_root)
             .env("PS3_VERBOSE", "0")
             .env("PS3_TITLE", "Cars: Race-O-Rama")
+            .env("PS3_CLEAN_TITLE", "1")
             .env("GCM_DEFAULT_CTX_REPOINT", "1")
             .env("GCM_FIFO_FRAGMENTS", "1")
             .env("VP_NOFIXPROJ", "1")
@@ -418,7 +486,17 @@ impl App {
             .env("RAMAPORT_MODE", &self.settings.mode)
             .env("RAMAPORT_FPS", fps)
             .env("RAMAPORT_VSYNC", if self.settings.vsync { "1" } else { "0" })
+            .env("RAMAPORT_HUD", if self.settings.perf_hud { "1" } else { "0" })
+            .env("TEX_ANISO", &self.settings.aniso)
+            .env("SHADOWS", if self.settings.shadows { "1" } else { "0" })
+            .env("TEX_MIPS", if self.settings.mipmaps { "1" } else { "0" })
+            .env("PAD_KBM", if self.settings.kbm_input { "1" } else { "0" })
+            .env("PAD_MERGE_PORT0", if self.settings.merge_port0 { "1" } else { "0" })
+            .env("PS3_LANG", if self.settings.language.eq_ignore_ascii_case("French") { "2" } else { "1" })
             .env("RAMAPORT_LANG", &self.settings.language);
+        if self.settings.render_scale != "auto" {
+            cmd.env("RES_SCALE", &self.settings.render_scale);
+        }
         if let Some(iso) = &iso_path {
             cmd.env("PS3_ISO_PATH", iso);
         }
@@ -627,12 +705,41 @@ fn auto_detect_game_dir() -> Option<PathBuf> {
 fn find_game_exe() -> Option<PathBuf> {
     let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
     let candidates = [
-        exe_dir.join("RamaPortGame.exe"),
         exe_dir.join("RamaPort.Runtime").join("RamaPortGame.exe"),
+        exe_dir.join("RamaPort.Runtime").join("bin").join("RamaPortGame.exe"),
+        exe_dir.join("RamaPortGame.exe"),
         exe_dir.join("..\\..\\..\\ramaport-recomp\\build\\RamaPortGame.exe"),
         PathBuf::from(r"H:\Dev\RamaPort\ramaport-recomp\build\RamaPortGame.exe"),
     ];
     candidates.into_iter().find(|p| p.is_file())
+}
+
+fn open_in_shell(path: &Path) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("explorer").arg(path).spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+fn savedata_dir() -> PathBuf {
+    if let Some(exe) = find_game_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let d = dir.join("gamedata").join("dev_hdd0").join("home").join("00000001").join("savedata");
+        if d.is_dir() {
+            return d;
+        }
+        return dir.join("gamedata");
+    }
+    profile_dir()
+}
+
+fn shadercache_dir() -> Option<PathBuf> {
+    find_game_exe()?.parent().map(|d| d.join("shadercache"))
 }
 
 fn muted(kit: &Kit, value: impl Into<String>) -> El {
@@ -740,7 +847,7 @@ fn garage(app: &App, kit: &Kit) -> El {
                             .w_full()
                             .h_full()
                             .pixels_fit(cover.pixels(), SurfaceFit::Fill)
-                            .surface_anchor(Align::Center, Align::Center)
+                            .surface_anchor(Align::Center, Align::Start)
                             .transition(Transition::opacity())
                             .motion(Spring::new(0.65, 0.0)),
                     ),
@@ -796,69 +903,243 @@ const SELECT_WIDTH: f32 = 200.0;
 fn settings(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
     let playing = app.playing;
     let owned = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<String>>();
-    let size_labels: Vec<String> = SIZES.iter().map(|(_, l)| (*l).to_owned()).collect();
-    let current_size =
-        SIZES.iter().find(|(k, _)| *k == app.settings.size).map_or(app.settings.size.as_str(), |(_, l)| *l);
-    let mode = choice(app, kit, "mode-select", "Display Mode", &app.settings.mode, &owned(MODES), |app, chosen| {
-        app.settings.mode = chosen.to_owned()
-    }, overlays);
-    let size = choice(app, kit, "size-select", "Resolution", current_size, &size_labels, |app, chosen| {
-        if let Some((k, _)) = SIZES.iter().find(|(_, l)| *l == chosen) {
-            app.settings.size = (*k).to_owned();
+
+    let tab_items = [
+        ("Graphics", "tab-graphics", SettingsTab::Graphics),
+        ("Gameplay", "tab-gameplay", SettingsTab::Gameplay),
+        ("System", "tab-system", SettingsTab::System),
+    ];
+    let tabs = row().key("settings-tabs").gap(6.0).children(tab_items.into_iter().map(|(label, key, tab)| {
+        let variant = if app.settings_tab == tab { ui::Variant::Secondary } else { ui::Variant::Ghost };
+        ui::button(
+            kit,
+            key,
+            label,
+            None,
+            variant,
+            ui::Size::Regular,
+            false,
+            press(move |app| {
+                app.settings_tab = tab;
+                app.open_select = None;
+            }),
+        )
+    }));
+
+    let body = match app.settings_tab {
+        SettingsTab::Graphics => {
+            let size_labels: Vec<String> = SIZES.iter().map(|(_, l)| (*l).to_owned()).collect();
+            let current_size =
+                SIZES.iter().find(|(k, _)| *k == app.settings.size).map_or(app.settings.size.as_str(), |(_, l)| *l);
+            let scale_labels: Vec<String> = RENDER_SCALES.iter().map(|(_, l)| (*l).to_owned()).collect();
+            let current_scale = RENDER_SCALES
+                .iter()
+                .find(|(k, _)| *k == app.settings.render_scale)
+                .map_or("Auto (Match Display)", |(_, l)| *l);
+            let aniso_labels: Vec<String> = ANISO_MODES.iter().map(|(_, l)| (*l).to_owned()).collect();
+            let current_aniso = ANISO_MODES
+                .iter()
+                .find(|(k, _)| *k == app.settings.aniso)
+                .map_or("16× Anisotropic", |(_, l)| *l);
+
+            let mode = choice(app, kit, "mode-select", "Display Mode", &app.settings.mode, &owned(MODES), |app, chosen| {
+                app.settings.mode = chosen.to_owned()
+            }, overlays);
+            let size = choice(app, kit, "size-select", "Resolution", current_size, &size_labels, |app, chosen| {
+                if let Some((k, _)) = SIZES.iter().find(|(_, l)| *l == chosen) {
+                    app.settings.size = (*k).to_owned();
+                }
+            }, overlays);
+            let rate = choice(app, kit, "rate-select", "Frame Rate Limit", &app.settings.rate, &owned(RATES), |app, chosen| {
+                app.settings.rate = chosen.to_owned()
+            }, overlays);
+            let vsync = ui::switch(kit, "vsync", "Vertical Sync (VSync)", app.settings.vsync, playing, |app: &mut App, _| {
+                app.settings.vsync = !app.settings.vsync
+            });
+
+            let render_scale = choice(app, kit, "scale-select", "Internal Resolution", current_scale, &scale_labels, |app, chosen| {
+                if let Some((k, _)) = RENDER_SCALES.iter().find(|(_, l)| *l == chosen) {
+                    app.settings.render_scale = (*k).to_owned();
+                }
+            }, overlays);
+            let aniso = choice(app, kit, "aniso-select", "Texture Filtering", current_aniso, &aniso_labels, |app, chosen| {
+                if let Some((k, _)) = ANISO_MODES.iter().find(|(_, l)| *l == chosen) {
+                    app.settings.aniso = (*k).to_owned();
+                }
+            }, overlays);
+            let shadows = ui::switch(kit, "shadows", "Dynamic Shadows", app.settings.shadows, playing, |app: &mut App, _| {
+                app.settings.shadows = !app.settings.shadows
+            });
+            let mipmaps = ui::switch(kit, "mipmaps", "Texture Mipmaps", app.settings.mipmaps, playing, |app: &mut App, _| {
+                app.settings.mipmaps = !app.settings.mipmaps
+            });
+            let perf_hud = ui::switch(kit, "perf-hud", "Performance HUD", app.settings.perf_hud, playing, |app: &mut App, _| {
+                app.settings.perf_hud = !app.settings.perf_hud
+            });
+
+            let display = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(6.0)
+                .child(astryx::section(kit, "Display", None).pb(4.0))
+                .child(astryx::field_row(kit, "Display Mode", "", mode))
+                .child(astryx::field_row(kit, "Resolution", "", size))
+                .child(astryx::field_row(kit, "Frame Rate Limit", "", rate))
+                .child(astryx::field_row(kit, "Vertical Sync (VSync)", "", vsync));
+            let rendering = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(6.0)
+                .child(astryx::section(kit, "Rendering & HUD", None).pb(4.0))
+                .child(astryx::field_row(kit, "Internal Resolution", "", render_scale))
+                .child(astryx::field_row(kit, "Texture Filtering", "", aniso))
+                .child(astryx::field_row(kit, "Dynamic Shadows", "", shadows))
+                .child(astryx::field_row(kit, "Texture Mipmaps", "", mipmaps))
+                .child(astryx::field_row(kit, "Performance HUD (F1)", "", perf_hud));
+
+            col()
+                .w_full()
+                .gap(20.0)
+                .pb(20.0)
+                .child(row().w_full().gap(24.0).child(display).child(ui::v_divider(kit)).child(rendering))
         }
-    }, overlays);
-    let rate = choice(app, kit, "rate-select", "Frame Rate Limit", &app.settings.rate, &owned(RATES), |app, chosen| {
-        app.settings.rate = chosen.to_owned()
-    }, overlays);
-    let language = choice(app, kit, "lang-select", "Language", &app.settings.language, &owned(LANGUAGES), |app, chosen| {
-        app.settings.language = chosen.to_owned()
-    }, overlays);
-    let vsync = ui::switch(kit, "vsync", "Vertical Sync (VSync)", app.settings.vsync, playing, |app: &mut App, _| {
-        app.settings.vsync = !app.settings.vsync
-    });
+        SettingsTab::Gameplay => {
+            let slide_labels: Vec<String> = SLIDESHOW_INTERVALS.iter().map(|(_, l)| (*l).to_owned()).collect();
+            let current_slide = SLIDESHOW_INTERVALS
+                .iter()
+                .find(|(k, _)| *k == app.settings.slideshow_secs)
+                .map_or("4 Seconds", |(_, l)| *l);
 
-    let display = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(6.0)
-        .child(astryx::section(kit, "Display", None).pb(4.0))
-        .child(astryx::field_row(kit, "Display Mode", "", mode))
-        .child(astryx::field_row(kit, "Resolution", "", size))
-        .child(astryx::field_row(kit, "Frame Rate Limit", "", rate))
-        .child(astryx::field_row(kit, "Vertical Sync (VSync)", "", vsync));
-    let game = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(6.0)
-        .child(astryx::section(kit, "Game", None).pb(4.0))
-        .child(astryx::field_row(kit, "Language", "", language));
+            let language = choice(app, kit, "lang-select", "Language", &app.settings.language, &owned(LANGUAGES), |app, chosen| {
+                app.settings.language = chosen.to_owned()
+            }, overlays);
+            let slideshow = choice(app, kit, "slide-select", "Backdrop Slideshow", current_slide, &slide_labels, |app, chosen| {
+                if let Some((k, _)) = SLIDESHOW_INTERVALS.iter().find(|(_, l)| *l == chosen) {
+                    app.settings.slideshow_secs = (*k).to_owned();
+                }
+            }, overlays);
+            let kbm = ui::switch(kit, "kbm-input", "Keyboard & Mouse Input", app.settings.kbm_input, playing, |app: &mut App, _| {
+                app.settings.kbm_input = !app.settings.kbm_input
+            });
+            let merge_p0 = ui::switch(kit, "merge-p0", "Merge All Controllers on Port 1", app.settings.merge_port0, playing, |app: &mut App, _| {
+                app.settings.merge_port0 = !app.settings.merge_port0
+            });
 
-    let source_input = ui::text_input(
-        kit,
-        "game-dir",
-        &app.source_edit,
-        "Game Source",
-        "PS3 ISO file or folder containing PS3_GAME",
-        playing || app.preparing,
-        |app: &mut App| &mut app.source_edit,
-        |_, _| {},
-    )
-    .grow(1.0)
-    .min_w(0.0);
-    let source = astryx::card(
-        kit,
-        "source",
-        col()
-            .w_full()
-            .gap(8.0)
-            .child(text("Game Source").font(kit.ty.ui_medium).color(kit.c.text_strong))
-            .child(
-                text("A decrypted PS3 ISO or the folder containing PS3_GAME (BLUS30319).")
-                    .font(kit.ty.small)
-                    .color(kit.c.text_muted),
+            let general = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(6.0)
+                .child(astryx::section(kit, "General", None).pb(4.0))
+                .child(astryx::field_row(kit, "Language", "", language))
+                .child(astryx::field_row(kit, "Backdrop Slideshow", "", slideshow));
+            let input = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(6.0)
+                .child(astryx::section(kit, "Controllers & Input", None).pb(4.0))
+                .child(astryx::field_row(kit, "Keyboard & Mouse Input", "", kbm))
+                .child(astryx::field_row(kit, "Merge Controllers on Port 1", "", merge_p0));
+
+            col()
+                .w_full()
+                .gap(20.0)
+                .pb(20.0)
+                .child(row().w_full().gap(24.0).child(general).child(ui::v_divider(kit)).child(input))
+        }
+        SettingsTab::System => {
+            let source_input = ui::text_input(
+                kit,
+                "game-dir",
+                &app.source_edit,
+                "Game Source",
+                "PS3 ISO file or folder containing PS3_GAME",
+                playing || app.preparing,
+                |app: &mut App| &mut app.source_edit,
+                |_, _| {},
             )
-            .child(row().w_full().center_y().gap(8.0).child(source_input).child(source_actions(app, kit))),
-    );
+            .grow(1.0)
+            .min_w(0.0);
+            let source = astryx::card(
+                kit,
+                "source",
+                col()
+                    .w_full()
+                    .gap(8.0)
+                    .child(text("Game Source").font(kit.ty.ui_medium).color(kit.c.text_strong))
+                    .child(
+                        text("A decrypted PS3 ISO or the folder containing PS3_GAME (BLUS30319).")
+                            .font(kit.ty.small)
+                            .color(kit.c.text_muted),
+                    )
+                    .child(row().w_full().center_y().gap(8.0).child(source_input).child(source_actions(app, kit))),
+            );
+            let tools = astryx::card(
+                kit,
+                "data-tools",
+                col()
+                    .w_full()
+                    .gap(10.0)
+                    .child(text("Data & Diagnostics").font(kit.ty.ui_medium).color(kit.c.text_strong))
+                    .child(
+                        text("Inspect saves, runtime logs, or clear compiled D3D12 shader cache.")
+                            .font(kit.ty.small)
+                            .color(kit.c.text_muted),
+                    )
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .center_y()
+                            .child(ui::button(
+                                kit,
+                                "open-saves",
+                                "Open Save Folder",
+                                Some(&icons::FOLDER_OPEN),
+                                ui::Variant::Secondary,
+                                ui::Size::Regular,
+                                false,
+                                press(|_| open_in_shell(&savedata_dir())),
+                            ))
+                            .child(ui::button(
+                                kit,
+                                "open-log",
+                                "Open Game Log",
+                                None,
+                                ui::Variant::Secondary,
+                                ui::Size::Regular,
+                                false,
+                                press(|app| {
+                                    let log = profile_dir().join("game.log");
+                                    if log.is_file() {
+                                        open_in_shell(&log);
+                                    } else {
+                                        open_in_shell(&profile_dir());
+                                        app.status = "No game.log yet — opened profile folder".to_owned();
+                                        app.error = false;
+                                    }
+                                }),
+                            ))
+                            .child(ui::button(
+                                kit,
+                                "clear-shaders",
+                                "Clear Shader Cache",
+                                Some(&astryx::icons::ROTATE_CCW),
+                                ui::Variant::Secondary,
+                                ui::Size::Regular,
+                                playing,
+                                press(|app| {
+                                    if let Some(sc) = shadercache_dir() {
+                                        let _ = fs::remove_dir_all(&sc);
+                                        let _ = fs::create_dir_all(&sc);
+                                        app.status = "Shader cache cleared".to_owned();
+                                        app.error = false;
+                                    }
+                                }),
+                            )),
+                    ),
+            );
+            col().w_full().gap(16.0).pb(20.0).child(source).child(tools)
+        }
+    };
 
     let actions = row()
         .gap(8.0)
@@ -875,6 +1156,7 @@ fn settings(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
                 app.settings = Settings::default();
                 app.settings.game_dir = dir;
                 let _ = app.settings.save(&app.settings_path);
+                app.schedule_backdrop_timer();
                 app.status = "Restored Default Settings".to_owned();
                 app.error = false;
             }),
@@ -896,23 +1178,24 @@ fn settings(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
             }),
         ));
 
-    let content = col()
-        .w_full()
-        .gap(20.0)
-        .pb(20.0)
-        .child(row().w_full().gap(24.0).child(display).child(ui::v_divider(kit)).child(game))
-        .child(source);
+    let scroll_key = match app.settings_tab {
+        SettingsTab::Graphics => "settings-graphics-scroll",
+        SettingsTab::Gameplay => "settings-gameplay-scroll",
+        SettingsTab::System => "settings-system-scroll",
+    };
+
     col()
         .key("settings-page")
         .grow(1.0)
         .min_h(0.0)
         .fill(kit.c.page)
         .items_stretch()
-        .gap(16.0)
+        .gap(14.0)
         .px(astryx::layout::PAGE_INSET)
         .pt(20.0)
-        .child(astryx::page_header(kit, "Settings", "Display, language and the game source.", vec![actions]))
-        .child(ui::scroll_area(kit, "settings-scroll", content))
+        .child(astryx::page_header(kit, "Settings", "Graphics, gameplay, input and system options.", vec![actions]))
+        .child(tabs)
+        .child(ui::scroll_area(kit, scroll_key, body))
 }
 
 fn footer(app: &App, kit: &Kit) -> El {

@@ -74,6 +74,100 @@ static int font_try(const char* path)
     return 1;
 }
 
+/* Runtime Win32 GDI fallback atlas (Segoe UI) when assets\ui_font.bin is absent.
+ * Allows clean FPS / performance HUD rendering in standalone ports (e.g. RamaPort). */
+static int font_build_gdi(void)
+{
+    const int AW = 1024, AH = 1024;
+    HDC hdc = CreateCompatibleDC(NULL);
+    if (!hdc) return 0;
+
+    BITMAPINFO bmi;
+    memset(&bmi, 0, sizeof bmi);
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = AW;
+    bmi.bmiHeader.biHeight = -AH; /* top-down */
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = NULL;
+    HBITMAP bmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (!bmp || !bits) { DeleteDC(hdc); return 0; }
+    HGDIOBJ old_bmp = SelectObject(hdc, bmp);
+    memset(bits, 0, (size_t)AW * AH * 4);
+
+    HFONT font = CreateFontA(-34, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                             ANSI_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                             ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, "Segoe UI");
+    HGDIOBJ old_font = SelectObject(hdc, font);
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, RGB(255, 255, 255));
+
+    TEXTMETRICA tm;
+    GetTextMetricsA(hdc, &tm);
+    const int cell_h = tm.tmHeight + 4;
+
+    UGlyph* gl = (UGlyph*)calloc(96, sizeof(UGlyph));
+    unsigned char* pix = (unsigned char*)calloc((size_t)AW * AH, 4);
+    if (!gl || !pix) {
+        free(gl); free(pix);
+        SelectObject(hdc, old_font); DeleteObject(font);
+        SelectObject(hdc, old_bmp); DeleteObject(bmp); DeleteDC(hdc);
+        return 0;
+    }
+
+    int cx = 8, cy = 8;
+    unsigned ng = 0;
+    for (int ch = 32; ch <= 126; ch++) {
+        char s[2] = { (char)ch, 0 };
+        SIZE sz = { 0, 0 };
+        GetTextExtentPoint32A(hdc, s, 1, &sz);
+        int gw = sz.cx > 0 ? sz.cx + 2 : 10;
+        int gh = sz.cy > 0 ? sz.cy : cell_h;
+        if (cx + gw + 4 >= AW) { cx = 8; cy += cell_h + 6; }
+        if (cy + gh + 4 >= AH) break;
+        TextOutA(hdc, cx + 1, cy, s, 1);
+        gl[ng].code = (unsigned)ch;
+        gl[ng].x = (short)cx;
+        gl[ng].y = (short)cy;
+        gl[ng].w = (short)gw;
+        gl[ng].h = (short)gh;
+        gl[ng].xo = 0;
+        gl[ng].yo = 0;
+        gl[ng].adv = (short)(sz.cx > 0 ? sz.cx : 10);
+        ng++;
+        cx += gw + 4;
+    }
+    GdiFlush();
+
+    /* Convert GDI grayscale RGB into RGBA8 white + alpha */
+    const unsigned char* src = (const unsigned char*)bits;
+    for (int i = 0; i < AW * AH; i++) {
+        unsigned char a = src[i * 4 + 1]; /* G channel */
+        pix[i * 4 + 0] = 255;
+        pix[i * 4 + 1] = 255;
+        pix[i * 4 + 2] = 255;
+        pix[i * 4 + 3] = a;
+    }
+    /* Solid white 4x4 texel block at (2, 2) for rect() */
+    for (int y = 0; y < 4; y++)
+        for (int x = 0; x < 4; x++) {
+            int idx = (y * AW + x) * 4;
+            pix[idx + 0] = pix[idx + 1] = pix[idx + 2] = pix[idx + 3] = 255;
+        }
+
+    SelectObject(hdc, old_font); DeleteObject(font);
+    SelectObject(hdc, old_bmp); DeleteObject(bmp); DeleteDC(hdc);
+
+    s_aw = (unsigned)AW; s_ah = (unsigned)AH;
+    s_nt = ng; s_tline = (unsigned)(tm.tmHeight > 0 ? tm.tmHeight : 34);
+    s_ni = 0; s_iline = s_tline;
+    s_wx = 2; s_wy = 2;
+    s_gl = gl; s_pix = pix;
+    return 1;
+}
+
 static int font_load(void)
 {
     if (s_font_state) return s_font_state > 0;
@@ -89,7 +183,8 @@ static int font_load(void)
             if (font_try(p)) { s_font_state = 1; return 1; }
         }
     }
-    fprintf(stderr, "[uiov] no assets\\ui_font.bin (run infamous-recomp\\tools\\extract_ui_font.py) -> MessageBox dialogs\n");
+    if (font_build_gdi()) { s_font_state = 1; return 1; }
+    fprintf(stderr, "[uiov] no assets\\ui_font.bin and GDI font fallback failed -> MessageBox dialogs\n");
     return 0;
 }
 
@@ -995,32 +1090,70 @@ static void tr_hud_build(void)
     text_draw(s_tr_hud, len, x0 + 12.0f, y0 + 14.0f - sz * 0.62f, sz, fg);
 }
 static void uiov_draw_list(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh);
-/* v212 F1 FPS counter: frames this overlay was drawn for (= presented guest frames), averaged over 0.5 s, top-left. */
+/* v212 F1 FPS counter: PistonPort-style top-right pill (FPS, frame time, output tier). */
 volatile int g_uiov_show_fps = 0;
+static int s_fps_env_init = 0;
 static double s_fps_val = 0.0;
+static double s_frame_ms = 0.0;
+static unsigned s_hud_bbw = 0, s_hud_bbh = 0;
 static void fps_tick(void)
 {
+    if (!s_fps_env_init) {
+        s_fps_env_init = 1;
+        const char* e = getenv("RAMAPORT_HUD");
+        if (e && *e && *e != '0') g_uiov_show_fps = 1;
+    }
     static LARGE_INTEGER f, t0; static unsigned n = 0;
     LARGE_INTEGER t; QueryPerformanceCounter(&t);
     if (!f.QuadPart) { QueryPerformanceFrequency(&f); t0 = t; }
     n++;
     const double dt = (double)(t.QuadPart - t0.QuadPart) / (double)f.QuadPart;
-    if (dt >= 0.5) { s_fps_val = n / dt; n = 0; t0 = t; }
+    if (dt >= 0.5) {
+        s_fps_val = n / dt;
+        s_frame_ms = (n > 0) ? (dt * 1000.0 / n) : 0.0;
+        n = 0; t0 = t;
+    }
 }
 static void fps_build(void)
 {
     if (!g_uiov_show_fps) return;
-    char t[32]; snprintf(t, sizeof t, "%.0f FPS", s_fps_val);
-    const float sz = 26.0f, w = text_width(t, (int)strlen(t), sz);
-    float bg[4], fg[4];
-    rgba(bg, 0, 0, 0, 0.55f); rect(16.0f, 16.0f, 16.0f + w + 24.0f, 16.0f + 40.0f, bg, bg, 0);
-    if (s_fps_val >= 58.0) rgba(fg, 0.55f, 1.0f, 0.55f, 1); else if (s_fps_val >= 45.0) rgba(fg, 1.0f, 0.9f, 0.4f, 1); else rgba(fg, 1.0f, 0.5f, 0.45f, 1);
-    text_draw(t, (int)strlen(t), 28.0f, 16.0f + 20.0f - sz * 0.62f, sz, fg);
+    const char* tier = "Native";
+    char tier_buf[32];
+    if (s_hud_bbh >= 2160)      tier = "4K";
+    else if (s_hud_bbh >= 1440) tier = "1440p";
+    else if (s_hud_bbh >= 1080) tier = "1080p";
+    else if (s_hud_bbh >= 900)  tier = "900p";
+    else if (s_hud_bbh > 0 && s_hud_bbh != 720) {
+        snprintf(tier_buf, sizeof tier_buf, "%up", s_hud_bbh);
+        tier = tier_buf;
+    }
+    char t[64];
+    snprintf(t, sizeof t, "%.0f FPS   %.1f ms   %s", s_fps_val, s_frame_ms, tier);
+    const float sz = 16.5f;
+    const float tw = text_width(t, (int)strlen(t), sz);
+    const float pad_x = 16.0f, box_h = 34.0f, margin = 16.0f;
+    const float box_w = tw + pad_x * 2.0f;
+    const float x1 = s_vw - margin;
+    const float x0 = x1 - box_w;
+    const float y0 = margin;
+    const float y1 = y0 + box_h;
+    float bg[4], bd[4], fg[4];
+    rgba(bg, 0.05f, 0.055f, 0.065f, 0.82f);
+    rgba(bd, 0.85f, 0.88f, 0.92f, 0.28f);
+    rgba(fg, 0.92f, 0.94f, 0.96f, 0.96f);
+    /* Dark pill with subtle 1px border (PistonPort style) */
+    rect(x0, y0, x1, y1, bg, bg, 0);
+    rect(x0, y0, x1, y0 + 1.0f, bd, bd, 0);
+    rect(x0, y1 - 1.0f, x1, y1, bd, bd, 0);
+    rect(x0, y0, x0 + 1.0f, y1, bd, bd, 0);
+    rect(x1 - 1.0f, y0, x1, y1, bd, bd, 0);
+    text_draw(t, (int)strlen(t), x0 + pad_x, y0 + (box_h - sz) * 0.5f - 1.0f, sz, fg);
 }
 static void uiov_draw_list(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh);
 static void fps_only(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh, DXGI_FORMAT rtfmt)
 {
     if (!g_uiov_show_fps || !font_load() || !gfx_init(dev, rtfmt)) return;
+    s_hud_bbw = bbw; s_hud_bbh = bbh;
     s_k = bbh / UIOV_VW_H; s_vw = bbw / s_k;
     s_vbi = (s_vbi + 1) % UIOV_FRAMES;
     s_v = s_vbmap[s_vbi]; s_nv = 0;

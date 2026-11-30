@@ -11622,20 +11622,27 @@ skip_dump_consider: ;
         ULONGLONG tnow = GetTickCount64();
         if (s_tt0 == 0) s_tt0 = tnow;
         if (tnow - s_tt0 >= 1000 && s_d3d.hwnd) {
-            extern char g_rsx_title_base[128];
-            char tb[256];
-            /* v228: show the size actually rendered (RES_SCALE backbuffer), not the guest's 1280x720 */
-            if (s_bbw && (s_bbw != s_d3d.width || s_bbh != s_d3d.height))
-                snprintf(tb, sizeof(tb), "%s | FPS: %.2f | draws: %u | %ux%u (game %ux%u)",
-                         g_rsx_title_base,
-                         s_tframes * 1000.0 / (double)(tnow - s_tt0),
-                         s_dbg_last_draws, BBW, BBH, s_d3d.width, s_d3d.height);
-            else
-                snprintf(tb, sizeof(tb), "%s | FPS: %.2f | draws: %u | %ux%u",
-                         g_rsx_title_base,
-                         s_tframes * 1000.0 / (double)(tnow - s_tt0),
-                         s_dbg_last_draws, s_d3d.width, s_d3d.height);
-            rf_set_title(tb);   /* v59: applied on the window thread */
+            static int s_clean_title = -1;
+            if (s_clean_title < 0) {
+                const char* e = getenv("PS3_CLEAN_TITLE");
+                s_clean_title = (e && *e && *e != '0') ? 1 : 0;
+            }
+            if (!s_clean_title) {
+                extern char g_rsx_title_base[128];
+                char tb[256];
+                /* v228: show the size actually rendered (RES_SCALE backbuffer), not the guest's 1280x720 */
+                if (s_bbw && (s_bbw != s_d3d.width || s_bbh != s_d3d.height))
+                    snprintf(tb, sizeof(tb), "%s | FPS: %.2f | draws: %u | %ux%u (game %ux%u)",
+                             g_rsx_title_base,
+                             s_tframes * 1000.0 / (double)(tnow - s_tt0),
+                             s_dbg_last_draws, BBW, BBH, s_d3d.width, s_d3d.height);
+                else
+                    snprintf(tb, sizeof(tb), "%s | FPS: %.2f | draws: %u | %ux%u",
+                             g_rsx_title_base,
+                             s_tframes * 1000.0 / (double)(tnow - s_tt0),
+                             s_dbg_last_draws, s_d3d.width, s_d3d.height);
+                rf_set_title(tb);   /* v59: applied on the window thread */
+            }
             s_tframes = 0;
             s_tt0 = tnow;
         }

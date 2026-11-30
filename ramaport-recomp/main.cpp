@@ -484,6 +484,8 @@ int main(int argc, char** argv)
         _putenv("PAD_KBM=0");
     if (!getenv("PS3_TITLE"))
         _putenv("PS3_TITLE=Cars: Race-O-Rama");
+    if (!getenv("PS3_CLEAN_TITLE"))
+        _putenv("PS3_CLEAN_TITLE=1");
     if (const char* vs = getenv("RAMAPORT_VSYNC")) {
         /* Flip-model DXGI swapchain with sync interval 0 (no ALLOW_TEARING) is already
          * 100% tear-free via DWM without blocking the D3D12 replay thread on a competing

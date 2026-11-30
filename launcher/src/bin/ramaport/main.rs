@@ -33,6 +33,28 @@ const DEFAULT_PAD_MAP: [usize; 15] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 
 /// PS3 digital bit index (0..15) for each of the 15 DualShock/Xbox buttons in `DUALSHOCK_ART` order.
 const PAD_BITS: [u8; 15] = [9, 8, 15, 14, 13, 3, 12, 10, 11, 1, 2, 4, 6, 7, 5];
 
+const DEFAULT_KEY_MAP: [&str; 15] = [
+    "W", "S", "Q", "E", "Space", "Enter", "H", "Left Ctrl", "R", "C", "V", "Up", "Down", "Left",
+    "Right",
+];
+
+const KEY_CHOICES: &[(&str, u16)] = &[
+    ("A", 0x41), ("B", 0x42), ("C", 0x43), ("D", 0x44), ("E", 0x45), ("F", 0x46), ("G", 0x47),
+    ("H", 0x48), ("I", 0x49), ("J", 0x4A), ("K", 0x4B), ("L", 0x4C), ("M", 0x4D), ("N", 0x4E),
+    ("O", 0x4F), ("P", 0x50), ("Q", 0x51), ("R", 0x52), ("S", 0x53), ("T", 0x54), ("U", 0x55),
+    ("V", 0x56), ("W", 0x57), ("X", 0x58), ("Y", 0x59), ("Z", 0x5A),
+    ("0", 0x30), ("1", 0x31), ("2", 0x32), ("3", 0x33), ("4", 0x34),
+    ("5", 0x35), ("6", 0x36), ("7", 0x37), ("8", 0x38), ("9", 0x39),
+    ("Up", 0x26), ("Down", 0x28), ("Left", 0x25), ("Right", 0x27),
+    ("Space", 0x20), ("Left Shift", 0xA0), ("Right Shift", 0xA1),
+    ("Left Ctrl", 0xA2), ("Right Ctrl", 0xA3), ("Left Alt", 0xA4),
+    ("Enter", 0x0D), ("Esc", 0x1B), ("Tab", 0x09), ("Backspace", 0x08),
+];
+
+fn vk_of_key(name: &str) -> Option<u16> {
+    KEY_CHOICES.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, vk)| *vk)
+}
+
 const SIZES: &[(&str, &str)] = &[
     ("1280x720", "1280 × 720 (720p)"),
     ("1600x900", "1600 × 900 (900p)"),
@@ -131,6 +153,9 @@ struct Settings {
     slideshow_secs: String,
     save_slot: String,
     pad_map: [usize; 15],
+    key_steer_left: String,
+    key_steer_right: String,
+    key_map: [String; 15],
 }
 
 impl Default for Settings {
@@ -160,6 +185,9 @@ impl Default for Settings {
             slideshow_secs: "4".to_owned(),
             save_slot: "default".to_owned(),
             pad_map: DEFAULT_PAD_MAP,
+            key_steer_left: "A".to_owned(),
+            key_steer_right: "D".to_owned(),
+            key_map: std::array::from_fn(|i| DEFAULT_KEY_MAP[i].to_owned()),
         }
     }
 }
@@ -216,6 +244,28 @@ impl Settings {
                                 s.pad_map.copy_from_slice(&map);
                             }
                         }
+                        "key_steer_left" => {
+                            if vk_of_key(v).is_some() {
+                                s.key_steer_left = v.to_owned();
+                            }
+                        }
+                        "key_steer_right" => {
+                            if vk_of_key(v).is_some() {
+                                s.key_steer_right = v.to_owned();
+                            }
+                        }
+                        "key_map" => {
+                            let parsed: Vec<String> = v
+                                .split(',')
+                                .map(|p| p.trim().to_owned())
+                                .filter(|k| vk_of_key(k).is_some())
+                                .collect();
+                            if parsed.len() == 15 {
+                                for (i, k) in parsed.into_iter().enumerate() {
+                                    s.key_map[i] = k;
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -235,8 +285,9 @@ impl Settings {
             .map(usize::to_string)
             .collect::<Vec<_>>()
             .join(",");
+        let key_map_str = self.key_map.join(",");
         let body = format!(
-            "game_dir={}\nsize={}\nmode={}\nrate={}\nvsync={}\nrender_scale={}\naniso={}\nshadows={}\nhigh_lod={}\ndepth_blur={}\nmipmaps={}\nperf_hud={}\nskip_intro={}\nfov={}\nvibration={}\nvolume={}\ngpu_id={}\nmonitor={}\nlanguage={}\nkbm_input={}\nmerge_port0={}\nslideshow_secs={}\nsave_slot={}\npad_map={}\n",
+            "game_dir={}\nsize={}\nmode={}\nrate={}\nvsync={}\nrender_scale={}\naniso={}\nshadows={}\nhigh_lod={}\ndepth_blur={}\nmipmaps={}\nperf_hud={}\nskip_intro={}\nfov={}\nvibration={}\nvolume={}\ngpu_id={}\nmonitor={}\nlanguage={}\nkbm_input={}\nmerge_port0={}\nslideshow_secs={}\nsave_slot={}\npad_map={}\nkey_steer_left={}\nkey_steer_right={}\nkey_map={}\n",
             self.game_dir,
             self.size,
             self.mode,
@@ -261,6 +312,9 @@ impl Settings {
             self.slideshow_secs,
             self.save_slot,
             pad_map_str,
+            self.key_steer_left,
+            self.key_steer_right,
+            key_map_str,
         );
         let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
         std::io::Write::write_all(&mut tmp, body.as_bytes())?;
@@ -602,8 +656,57 @@ impl App {
         self.dirty();
     }
 
+    fn remap_key(&mut self, slot: usize, chosen: &str) {
+        if slot >= 15 || vk_of_key(chosen).is_none() {
+            return;
+        }
+        let prev = self.settings.key_map[slot].clone();
+        if prev == chosen {
+            return;
+        }
+        if self.settings.key_steer_left == chosen {
+            self.settings.key_steer_left = prev;
+        } else if self.settings.key_steer_right == chosen {
+            self.settings.key_steer_right = prev;
+        } else if let Some(other) = self.settings.key_map.iter().position(|k| k == chosen) {
+            self.settings.key_map[other] = prev;
+        }
+        self.settings.key_map[slot] = chosen.to_owned();
+        self.dirty();
+    }
+
+    fn remap_steer_key(&mut self, right: bool, chosen: &str) {
+        if vk_of_key(chosen).is_none() {
+            return;
+        }
+        let prev = if right {
+            self.settings.key_steer_right.clone()
+        } else {
+            self.settings.key_steer_left.clone()
+        };
+        if prev == chosen {
+            return;
+        }
+        if right && self.settings.key_steer_left == chosen {
+            self.settings.key_steer_left = prev;
+        } else if !right && self.settings.key_steer_right == chosen {
+            self.settings.key_steer_right = prev;
+        } else if let Some(other) = self.settings.key_map.iter().position(|k| k == chosen) {
+            self.settings.key_map[other] = prev;
+        }
+        if right {
+            self.settings.key_steer_right = chosen.to_owned();
+        } else {
+            self.settings.key_steer_left = chosen.to_owned();
+        }
+        self.dirty();
+    }
+
     fn reset_controls(&mut self) {
         self.settings.pad_map = DEFAULT_PAD_MAP;
+        self.settings.key_steer_left = "A".to_owned();
+        self.settings.key_steer_right = "D".to_owned();
+        self.settings.key_map = std::array::from_fn(|i| DEFAULT_KEY_MAP[i].to_owned());
         let _ = self.settings.save(&self.settings_path);
         self.status = "Ready to Play".to_owned();
         self.push_toast("Controls Reset", None, false);
@@ -1018,6 +1121,23 @@ impl App {
                 .collect();
             if !remap.is_empty() {
                 cmd.env("RAMAPORT_PAD_REMAP", remap.join(","));
+            }
+        }
+        {
+            let mut kmap = Vec::with_capacity(17);
+            if let Some(vk) = vk_of_key(&self.settings.key_steer_left) {
+                kmap.push(format!("sl:{vk}"));
+            }
+            if let Some(vk) = vk_of_key(&self.settings.key_steer_right) {
+                kmap.push(format!("sr:{vk}"));
+            }
+            for (i, key) in self.settings.key_map.iter().enumerate() {
+                if let Some(vk) = vk_of_key(key) {
+                    kmap.push(format!("{}:{vk}", PAD_BITS[i]));
+                }
+            }
+            if !kmap.is_empty() {
+                cmd.env("RAMAPORT_KEY_REMAP", kmap.join(","));
             }
         }
         if let Some(slot) = self.slots.iter().find(|s| s.id == self.settings.save_slot)

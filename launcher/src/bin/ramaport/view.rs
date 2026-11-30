@@ -10,8 +10,8 @@ use crate::kit::{self as ui, Placement};
 
 use crate::icons;
 use crate::{
-    ANISO_MODES, App, FOV_SCALES, LANGUAGES, MODES, Page, RATES, RENDER_SCALES, SIZES,
-    SLIDESHOW_INTERVALS, SaveSlot, Settings, SettingsTab, ToastNotice,
+    ANISO_MODES, App, FOV_SCALES, KEY_CHOICES, LANGUAGES, MODES, Page, RATES, RENDER_SCALES,
+    SIZES, SLIDESHOW_INTERVALS, SaveSlot, Settings, SettingsTab, ToastNotice,
 };
 
 const ICON: &[u8] = include_bytes!("../../../assets/ramaport-launcher.png");
@@ -72,16 +72,6 @@ const PAD_ACTIONS: [&str; 15] = [
     "Accelerate", "Brake / Reverse", "Handbrake / Cancel", "Confirm / Jump", "Boost / Nitro",
     "Pause Menu", "Horn / Taunt", "Powerslide / Drift", "Jump / Hop", "Look Back",
     "Camera / Tricks", "Menu Up", "Menu Down", "Menu Left", "Menu Right",
-];
-
-// Keyboard input enters the same physical-button map as the controller in cellPad.c.
-const KEYBOARD_LABELS: [&str; 15] = [
-    "2", "1", "A", "Z", "X", "Enter", "S", "Q", "W", "Unbound", "Unbound",
-    "Up", "Down", "Left", "Right",
-];
-const KBM_LABELS: [&str; 15] = [
-    "R", "Q", "F", "Space", "C", "Esc / Enter", "E", "Right Mouse", "Left Mouse",
-    "V", "Middle Mouse", "Ctrl", "Down", "Left", "Right",
 ];
 
 const DUALSHOCK_LABELS: [&str; 15] = [
@@ -1051,9 +1041,9 @@ fn control_columns(action: El, keyboard: El, playstation: El, xbox: El) -> El {
         .gap(12.0)
         .px(10.0)
         .child(el().grow(1.0).min_w(0.0).child(action))
-        .child(el().w(115.0).child(keyboard))
-        .child(el().w(203.0).child(playstation))
-        .child(el().w(147.0).child(xbox))
+        .child(el().w(148.0).child(keyboard))
+        .child(el().w(196.0).child(playstation))
+        .child(el().w(136.0).child(xbox))
 }
 
 fn pad_cell(kit: &Kit, image: Option<&Image>, label: &str) -> El {
@@ -1090,19 +1080,75 @@ fn controls(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
     .pr(24.0)
     .fill(kit.c.layer_01)
     .radius(kit.radius.sm);
-    let steer = control_columns(
-        body(kit, "Steer"),
-        body(kit, if app.settings.kbm_input { "A / D" } else { "Left / Right" }),
+    let key_options: Vec<String> = KEY_CHOICES.iter().map(|(k, _)| (*k).to_owned()).collect();
+    let steer_select = |toggle_key: &'static str, title: &'static str, current: &str, right: bool, overlays: &mut Vec<El>| {
+        let open = app.menu.as_deref() == Some(toggle_key);
+        ui::select(
+            kit,
+            toggle_key,
+            title,
+            current,
+            &key_options,
+            136.0,
+            136.0,
+            Placement::BottomStart,
+            !active,
+            open,
+            move |app: &mut App| {
+                app.menu = (app.menu.as_deref() != Some(toggle_key)).then(|| toggle_key.to_owned());
+            },
+            |app: &mut App| app.menu = None,
+            move |app: &mut App, chosen: &str, _| {
+                app.remap_steer_key(right, chosen);
+                app.menu = None;
+            },
+            overlays,
+        )
+    };
+    let steer_left = control_columns(
+        body(kit, "Steer Left"),
+        steer_select("key-steer-l", "Steer Left", &app.settings.key_steer_left, false, overlays),
         pad_cell(kit, assets.map(|a| &a.dualshock_stick), "Left Stick"),
         pad_cell(kit, assets.map(|a| &a.xbox_stick), "Left Stick"),
-    );
+    )
+    .key("control-steer-l");
+    let steer_right = control_columns(
+        body(kit, "Steer Right"),
+        steer_select("key-steer-r", "Steer Right", &app.settings.key_steer_right, true, overlays),
+        pad_cell(kit, assets.map(|a| &a.dualshock_stick), "Left Stick"),
+        pad_cell(kit, assets.map(|a| &a.xbox_stick), "Left Stick"),
+    )
+    .key("control-steer-r");
     let ds_options: Vec<String> = DUALSHOCK_LABELS.iter().map(|s| (*s).to_owned()).collect();
-    let mut list = col().w_full().child(steer);
-    let keys = if app.settings.kbm_input { &KBM_LABELS } else { &KEYBOARD_LABELS };
+    let mut list = col().w_full().child(steer_left).child(steer_right);
     for (index, name) in PAD_ACTIONS.iter().enumerate() {
         let mapped = app.settings.pad_map[index].min(14);
         let dualshock = assets.map(|a| &a.dualshock[mapped]);
         let xbox_art = assets.map(|a| &a.xbox[mapped]);
+        let k_toggle = format!("key-btn-{index}");
+        let k_open = app.menu.as_deref() == Some(k_toggle.as_str());
+        let k_tk = k_toggle.clone();
+        let key_select = ui::select(
+            kit,
+            &k_toggle,
+            name,
+            &app.settings.key_map[index],
+            &key_options,
+            136.0,
+            136.0,
+            Placement::BottomStart,
+            !active,
+            k_open,
+            move |app: &mut App| {
+                app.menu = (app.menu.as_ref() != Some(&k_tk)).then(|| k_tk.clone());
+            },
+            |app: &mut App| app.menu = None,
+            move |app: &mut App, chosen: &str, _| {
+                app.remap_key(index, chosen);
+                app.menu = None;
+            },
+            overlays,
+        );
         let toggle_key = format!("pad-btn-{index}");
         let open = app.menu.as_deref() == Some(toggle_key.as_str());
         let tk = toggle_key.clone();
@@ -1132,7 +1178,7 @@ fn controls(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
         list = list.child(
             control_columns(
                 body(kit, *name),
-                body(kit, keys[mapped]),
+                key_select,
                 row().gap(7.0).center_y().child(art(dualshock, 21.0, 21.0)).child(select),
                 pad_cell(kit, xbox_art, XBOX_LABELS[mapped]),
             )

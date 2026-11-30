@@ -616,6 +616,82 @@ static void pad_poll_keyboard(int merge)
     static int off = -1;
     if (off < 0) off = getenv("PAD_NO_KEYBOARD") ? 1 : 0;
     if (off) return;
+
+    /* RAMAPORT_KEY_REMAP="sl:<vk>,sr:<vk>,<bit>:<vk>,..." custom keyboard bindings from launcher */
+    static int s_kr_init = 0, s_kr_active = 0;
+    static int s_kr_sl = 0, s_kr_sr = 0;
+    static int s_kr_btn[16];
+    if (!s_kr_init) {
+        s_kr_init = 1;
+        const char* ke = getenv("RAMAPORT_KEY_REMAP");
+        if (ke && *ke) {
+            const char* p = ke;
+            while (*p) {
+                while (*p == ',' || *p == ' ') p++;
+                if (!*p) break;
+                if (p[0] == 's' && p[1] == 'l' && p[2] == ':') {
+                    p += 3;
+                    s_kr_sl = (int)strtol(p, (char**)&p, 0);
+                    s_kr_active = 1;
+                } else if (p[0] == 's' && p[1] == 'r' && p[2] == ':') {
+                    p += 3;
+                    s_kr_sr = (int)strtol(p, (char**)&p, 0);
+                    s_kr_active = 1;
+                } else {
+                    char* end = NULL;
+                    long bit = strtol(p, &end, 10);
+                    if (!end || *end != ':') break;
+                    p = end + 1;
+                    long vk = strtol(p, &end, 0);
+                    if (bit >= 0 && bit < 16 && vk > 0 && vk < 256) {
+                        s_kr_btn[bit] = (int)vk;
+                        s_kr_active = 1;
+                    }
+                    p = end ? end : p;
+                }
+            }
+            if (s_kr_active)
+                printf("[cellPad] RAMAPORT_KEY_REMAP active (%s)\n", ke);
+        }
+    }
+
+    if (s_kr_active) {
+        PadHostState* hs = &s_host_state[0];
+        if (!pad_host_window_focused()) {
+            if (!merge) {
+                hs->buttons = 0;
+                hs->analog_lx = hs->analog_ly = 128;
+                hs->analog_rx = hs->analog_ry = 128;
+                hs->trigger_l2 = hs->trigger_r2 = 0;
+                hs->connected = 1;
+            }
+            return;
+        }
+        u16 btns = 0;
+        for (int b = 0; b < 16; b++) {
+            if (s_kr_btn[b] > 0 && (GetAsyncKeyState(s_kr_btn[b]) & 0x8000))
+                btns |= (u16)(1u << b);
+        }
+        int sl = (s_kr_sl > 0) && ((GetAsyncKeyState(s_kr_sl) & 0x8000) != 0);
+        int sr = (s_kr_sr > 0) && ((GetAsyncKeyState(s_kr_sr) & 0x8000) != 0);
+        if (merge) {
+            hs->buttons |= btns;
+            if (sl || sr) hs->analog_lx = (u8)(sl ? 0 : 255);
+            if (btns & CELL_PAD_CTRL_L2) hs->trigger_l2 = 255;
+            if (btns & CELL_PAD_CTRL_R2) hs->trigger_r2 = 255;
+            return;
+        }
+        hs->buttons   = btns;
+        hs->connected = 1;
+        hs->analog_lx = (u8)(sl ? 0 : (sr ? 255 : 128));
+        hs->analog_ly = (u8)((btns & CELL_PAD_CTRL_UP) ? 0 :
+                             (btns & CELL_PAD_CTRL_DOWN) ? 255 : 128);
+        hs->analog_rx = hs->analog_ry = 128;
+        hs->trigger_l2 = (u8)((btns & CELL_PAD_CTRL_L2) ? 255 : 0);
+        hs->trigger_r2 = (u8)((btns & CELL_PAD_CTRL_R2) ? 255 : 0);
+        return;
+    }
+
     if (pad_kbm_on()) { pad_poll_kbm(merge); return; }
 
     PadHostState* hs = &s_host_state[0];

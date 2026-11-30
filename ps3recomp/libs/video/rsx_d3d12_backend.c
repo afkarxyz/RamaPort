@@ -201,6 +201,7 @@ typedef struct {
     int samp_tbl;       /* sampler-table index (SAMP_GUEST), 0 = default linear/wrap */
     int vs_idx;         /* VPVSEntry slot for this draw's vertex program (-1 = primary) */
     int blend;          /* guest blend enable at draw time */
+    int center_hud;     /* use the centered 16:9 viewport for title UI sprites */
     u32 blend_key;      /* packed guest blend state (factors+equation), PSO key */
     /* Render-to-texture: which colour surface this op targets. 0 = a display
      * buffer (the swap-chain backbuffer); else the resolved vm offset of an
@@ -7337,10 +7338,45 @@ static int fpr_fast_on(void)
         fprintf(stderr, "[FPR_FAST] v221C per-record FP memo re-use (one memcmp against the frame snapshot): %s (FPR_FAST=1 = on; ABX 0x100000 = off)%c", v ? "ON" : "off", 10); }
     return v && !(g_abx & 0x100000);
 }
-static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
+/* The BLUS30319 sprite VP draws the HUD in a 16:9 canvas. The same
+ * program also paints a full-screen dimmer with an 8x8 solid texture. */
+static int ramaport_center_hud(const D3D12DrawRecord* dr, const rsx_state* st)
 {
-    if (dr) ((D3D12DrawRecord*)dr)->fp_meta_valid = 0;
+    if (s_aspect_scale >= 1.0f || dr->rt_off || !dr->blend ||
+        dr->vs_idx < 0 || dr->vs_idx >= s_d3d.vp_vs_n ||
+        s_d3d.vp_vs[dr->vs_idx].hash != 0xA980BE2Bu)
+        return 0;
+    if (dr->tex[0].w != 8 || dr->tex[0].h != 8 || dr->vertex_count != 6 ||
+        dr->vb_chunk >= VP_MAX_CHUNKS)
+        return 1;
+
+    /* A solid quad spanning both edges is a screen fade or backdrop. Test
+     * the X transform used by this VP; small HUD panels share its texture. */
+    const u8* vb = s_vpc_map[s_d3d.vp_parity][dr->vb_chunk];
+    if (!vb || dr->vb_stride < 16 || dr->vb_stride > 256 ||
+        (u64)dr->vb_byte_offset + 6u * dr->vb_stride > (u64)s_vp_max_verts * 256u)
+        return 1;
+    const float (*c)[4] = st->vertex_constants;
+    const float edge = 0.99f * (c[467][1] + c[35][3]) * c[34][3];
+    const float offset = c[467][0] * c[27][2] + c[27][3] + c[35][0];
+    int left = 0, right = 0;
+    for (unsigned i = 0; i < 6 && edge > 0.0f; ++i) {
+        const float* pos = (const float*)(vb + dr->vb_byte_offset + i * dr->vb_stride);
+        float x = (pos[0] * c[27][0] + pos[1] * c[27][1] + offset) * c[34][0];
+        left |= x <= -edge;
+        right |= x >= edge;
+        if (left && right) return 0;
+    }
+    return 1;
+}
+
+static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
+{
     const rsx_state* st = s_d3d.current_rsx_state;
+    if (dr) {
+        dr->fp_meta_valid = 0;
+        dr->center_hud = st && ramaport_center_hud(dr, st);
+    }
     if (!s_d3d.vp_cb_mapped || !st || slot >= s_max_draws) return;
     /* v221C: s_vs_attr (only read by the frame capture) is re-written only when the attribute layout changed since the
      * last write (d3d12_set_vertex_attribs sets s_vsattr_chg; every FORMAT/OFFSET method sets vertex_dirty, which the
@@ -7443,13 +7479,13 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                 if (fpr_fast_on() && s_snap && fp_memo_on() && m->addr == dr->fp_addr && m->len && m->sp &&
                     m->sep == s_fpsnap_ep && m->spar == (u32)s_d3d.vp_parity && memcmp(src, m->sp, m->len) == 0) {
                     memcpy(&ts[20], m->klast, (size_t)m->skw * 4u);
-                    ((D3D12DrawRecord*)dr)->fp_uc = m->sp;
+                    dr->fp_uc = m->sp;
                     uh = m->smh; kwords = m->skw;
                     s_fpm_hit++; s_fpr_fast++;
                 } else
                 if (fp_memo_on() && m->addr == dr->fp_addr && m->len && fp_memo_match(m, src, &ts[20], &mh)) {
                     const u8* uc_ = s_snap ? fpsnap_get_known(dr->fp_addr, src, m->len, mh) : NULL;
-                    ((D3D12DrawRecord*)dr)->fp_uc = uc_;
+                    dr->fp_uc = uc_;
                     uh = uc_ ? mh : 0;
                     s_fpm_hit++;
                     kwords = 4u * (m->nisk < FP_K_SLOTS ? m->nisk : FP_K_SLOTS);   /* v219j: fp_memo_match wrote these */
@@ -7461,7 +7497,7 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                 m->sp = NULL;   /* v221C: the memo is refilled (or dropped) below */
                 int nk = fp_fill_consts(src, 4096, &ts[20], FP_K_SLOTS);   /* fp_constants[64] */
                 kwords = 4u * (u32)(nk < 0 ? 0 : nk < FP_K_SLOTS ? nk : FP_K_SLOTS);   /* v219j */
-                ((D3D12DrawRecord*)dr)->fp_uc = s_snap ? fpsnap_get(dr->fp_addr, src, &uh) : NULL;
+                dr->fp_uc = s_snap ? fpsnap_get(dr->fp_addr, src, &uh) : NULL;
                 if (fp_memo_on()) {
                     u32 k_ = 0, ch_ = 0, fh_ = 0, used_ = 0;
                     if (fp_scan(src, 4096, &k_, &ch_, &fh_, &used_) && used_) {
@@ -7486,7 +7522,7 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                     s_fpm_miss++;
                 }
                 }
-                ((D3D12DrawRecord*)dr)->fp_uh = uh;
+                dr->fp_uh = uh;
                 if (fp_binding_meta_on() && fp_memo_on() && m->addr == dr->fp_addr && m->len && dr->fp_uc) {
                     D3D12DrawRecord* wr = (D3D12DrawRecord*)dr;
                     wr->fp_code_hash = m->code_hash; wr->fp_const_count = m->const_count;
@@ -7526,7 +7562,7 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
             const u32 nw = 20u + kwords;
             if (s_fl_k == kwords && slot > s_fl_slot && s_fl_frame == s_frame_no && s_fl_par == s_d3d.vp_parity &&
                 !memcmp(s_fl, tsb, nw * 4u) && !memcmp(&s_fl[280], &tsb[280], 16)) {
-                ((D3D12DrawRecord*)dr)->fcb_slot = s_fl_slot; s_fl_hit++;
+                dr->fcb_slot = s_fl_slot; s_fl_hit++;
             } else {
                 memcpy(ts_wc, tsb, nw * 4u); memcpy(&ts_wc[280], &tsb[280], 16);
                 memcpy(s_fl, tsb, nw * 4u); memcpy(&s_fl[280], &tsb[280], 16);
@@ -7572,7 +7608,7 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
             slot > s_vcb_slot && s_vcb_frame == s_frame_no && s_vcb_par == s_d3d.vp_parity &&
             !memcmp(zin, s_vcb_z, sizeof zin) && s_vcb_dq == dlss_q &&
             (!cchg || (s_vcb_cmp > 0 && s_vcb_sh_ok && ve0->cvalid && !ve0->crel && !(g_abx & 0x40000000) && vcb_runs_equal(ve0, st)))) {   /* v219m: equal re-sent constants (VCB_CMP=1) */
-            ((D3D12DrawRecord*)dr)->vcb_slot = s_vcb_slot;
+            dr->vcb_slot = s_vcb_slot;
             s_vcb_hit++;
             if (s_frame_no / 600u != s_vcb_rep) { s_vcb_rep = s_frame_no / 600u;
                 fprintf(stderr, "[VCB_DEDUP] %llu re-used, %llu written (%.1f %% re-used)%c", (unsigned long long)s_vcb_hit,
@@ -7706,8 +7742,6 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                if (lock < 0) { const char* le = getenv("DBG_LOCK"); lock = le ? atoi(le) : 0; }
                if (lock && s_lock_valid) { ux = s_lock_x; uy = s_lock_y; }
                vpx[0] = k; vpx[1] = k; vpx[4] = -ux * k; vpx[5] = -uy * k; } }
-    /* RamaPort applies its view settings in the guest camera, before culling. */
-
 #ifdef PS3RECOMP_DLSS
     if (dr && dlss_hooks_on()) {   /* DLAA: camera tracking / probe see the unjittered epilogue, then the scene draws get the jitter */
         const VPVSEntry* dve = (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n) ? &s_d3d.vp_vs[vs_idx] : NULL;
@@ -10789,6 +10823,11 @@ static void render_frame_exec(void)
                             dvp.Width *= sx; dvp.Height *= sy;
                         }
                     } }
+                    if (dr->center_hud) {
+                        float width = dvp.Width * s_aspect_scale;
+                        dvp.TopLeftX += (dvp.Width - width) * 0.5f;
+                        dvp.Width = width;
+                    }
                     D3D12_RECT dsc = {(LONG)dvp.TopLeftX, (LONG)dvp.TopLeftY,
                                       (LONG)(dvp.TopLeftX + dvp.Width),
                                       (LONG)(dvp.TopLeftY + dvp.Height)};

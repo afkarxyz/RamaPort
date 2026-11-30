@@ -246,20 +246,24 @@ impl App {
                 return;
             }
             let cache_dir = iso_cache_dir();
-            if let Some((vfs_root, eboot_elf)) = resolve_game_paths(&cache_dir) {
-                self.spawn_game(game_exe, vfs_root, eboot_elf);
+            let cached_elf = cache_dir.join("EBOOT.elf");
+            if cached_elf.is_file() {
+                self.spawn_game(game_exe, cache_dir, cached_elf, Some(src));
                 return;
             }
             self.preparing = true;
             self.error = false;
-            self.status = "Preparing ISO (first-time extract)…".to_owned();
+            self.status = "Preparing EBOOT.elf from ISO…".to_owned();
             let handle = self.handle.clone();
+            let iso_clone = src.clone();
             thread::spawn(move || {
-                let res = prepare_iso_cache(&src, &cache_dir);
+                let res = prepare_iso_eboot(&iso_clone, &cache_dir);
                 handle.update(move |app, _| {
                     app.preparing = false;
                     match res {
-                        Ok((vfs_root, eboot_elf)) => app.spawn_game(game_exe, vfs_root, eboot_elf),
+                        Ok((vfs_root, eboot_elf)) => {
+                            app.spawn_game(game_exe, vfs_root, eboot_elf, Some(iso_clone))
+                        }
                         Err(err) => {
                             app.status = err;
                             app.error = true;
@@ -270,14 +274,21 @@ impl App {
             return;
         }
         let Some((vfs_root, eboot_elf)) = resolve_game_paths(&src) else {
-            self.status = "Select a PS3 ISO or folder containing PS3_GAME/USRDIR/EBOOT.elf".to_owned();
+            self.status =
+                "Select a PS3 ISO or folder containing PS3_GAME/USRDIR/EBOOT.elf".to_owned();
             self.error = true;
             return;
         };
-        self.spawn_game(game_exe, vfs_root, eboot_elf);
+        self.spawn_game(game_exe, vfs_root, eboot_elf, None);
     }
 
-    fn spawn_game(&mut self, game_exe: PathBuf, vfs_root: PathBuf, eboot_elf: PathBuf) {
+    fn spawn_game(
+        &mut self,
+        game_exe: PathBuf,
+        vfs_root: PathBuf,
+        eboot_elf: PathBuf,
+        iso_path: Option<PathBuf>,
+    ) {
         let (w, h) = self
             .settings
             .size
@@ -298,6 +309,9 @@ impl App {
             .env("RAMAPORT_FPS", fps)
             .env("RAMAPORT_VSYNC", if self.settings.vsync { "1" } else { "0" })
             .env("RAMAPORT_LANG", &self.settings.language);
+        if let Some(iso) = &iso_path {
+            cmd.env("PS3_ISO_PATH", iso);
+        }
         if let Some(dir) = game_exe.parent() {
             cmd.current_dir(dir);
         }
@@ -421,26 +435,30 @@ fn find_rpcs3_exe() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-fn prepare_iso_cache(iso_path: &Path, cache_dir: &Path) -> Result<(PathBuf, PathBuf), String> {
-    iso::extract_ps3_game(iso_path, cache_dir)
-        .map_err(|e| format!("Failed to extract ISO: {e}"))?;
-    let eboot_bin = cache_dir.join("PS3_GAME").join("USRDIR").join("EBOOT.BIN");
-    let eboot_elf = cache_dir.join("PS3_GAME").join("USRDIR").join("EBOOT.elf");
-    if !eboot_elf.is_file() {
-        let Some(rpcs3) = find_rpcs3_exe() else {
-            return Err("EBOOT.BIN needs decryption (rpcs3.exe not found)".to_owned());
-        };
-        let mut cmd = Command::new(&rpcs3);
-        cmd.args(["--headless", "--decrypt"]).arg(&eboot_bin);
-        if let Some(wd) = rpcs3.parent() {
-            cmd.current_dir(wd);
-        }
-        let st = cmd
-            .status()
-            .map_err(|e| format!("Failed to run rpcs3 --decrypt: {e}"))?;
-        if !st.success() || !eboot_elf.is_file() {
-            return Err("Could not decrypt EBOOT.BIN from ISO".to_owned());
-        }
+fn prepare_iso_eboot(iso_path: &Path, cache_dir: &Path) -> Result<(PathBuf, PathBuf), String> {
+    fs::create_dir_all(cache_dir).map_err(|e| format!("Failed to create cache dir: {e}"))?;
+    let eboot_elf = cache_dir.join("EBOOT.elf");
+    if eboot_elf.is_file() {
+        return Ok((cache_dir.to_path_buf(), eboot_elf));
+    }
+    let eboot_bin = cache_dir.join("EBOOT.BIN");
+    let bytes = iso::read_file(iso_path, "PS3_GAME/USRDIR/EBOOT.BIN")
+        .map_err(|e| format!("Failed to read EBOOT.BIN from ISO: {e}"))?;
+    fs::write(&eboot_bin, bytes).map_err(|e| format!("Failed to write EBOOT.BIN: {e}"))?;
+    let Some(rpcs3) = find_rpcs3_exe() else {
+        return Err("EBOOT.BIN needs decryption (rpcs3.exe not found)".to_owned());
+    };
+    let mut cmd = Command::new(&rpcs3);
+    cmd.args(["--headless", "--decrypt"]).arg(&eboot_bin);
+    if let Some(wd) = rpcs3.parent() {
+        cmd.current_dir(wd);
+    }
+    let st = cmd
+        .status()
+        .map_err(|e| format!("Failed to run rpcs3 --decrypt: {e}"))?;
+    let _ = fs::remove_file(&eboot_bin);
+    if !st.success() || !eboot_elf.is_file() {
+        return Err("Could not decrypt EBOOT.BIN from ISO".to_owned());
     }
     Ok((cache_dir.to_path_buf(), eboot_elf))
 }

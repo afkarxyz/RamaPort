@@ -21,7 +21,7 @@
 #include "ps3emu/error_codes.h"
 
 extern "C" {
-int ps3_stdout_immediate = 1;
+int ps3_stdout_immediate(void) { return 0; }
 volatile int g_lodx_ab_set = 0;
 void* spu_plug_lookup(void* ctx, uint32_t pc) {
     (void)ctx;

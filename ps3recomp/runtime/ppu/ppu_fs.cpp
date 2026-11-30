@@ -26,6 +26,11 @@
 #include <sys/stat.h>
 #include <thread>   /* v114 */
 #include <chrono>
+#include <string>
+#include <vector>
+#include <unordered_map>
+#include <mutex>
+#include <cctype>
 #include "../platform/win32_dirent.h"   /* <dirent.h>, or a Win32 stand-in */
 
 /* Guest-resolving host backtrace (ppu_loader.cpp). Must be declared at file scope:
@@ -154,6 +159,144 @@ static void host_path(char* out, size_t cap, const char* guest)
 #define FS_MAX 256
 static FILE* g_files[FS_MAX];
 static uint8_t g_fd_usm[FS_MAX];
+
+/* ---- Direct ISO9660 streaming VFS ($PS3_ISO_PATH) ---- */
+struct IsoNode {
+    std::string name;
+    uint64_t offset = 0;
+    uint64_t size = 0;
+    bool is_dir = false;
+    std::vector<std::string> children;
+};
+struct IsoFd {
+    bool active = false;
+    uint64_t base_off = 0;
+    uint64_t size = 0;
+    uint64_t pos = 0;
+};
+struct IsoDirHandle {
+    bool active = false;
+    std::vector<std::pair<std::string, bool>> entries;
+    size_t idx = 0;
+};
+static IsoFd g_iso_fd[FS_MAX];
+static IsoDirHandle g_iso_dir[FS_MAX];
+static std::mutex g_iso_init_mu;
+static int g_iso_ready = 0;
+static std::string g_iso_path;
+static std::unordered_map<std::string, IsoNode> g_iso_nodes;
+
+static inline int iso_seek64(FILE* f, int64_t off, int origin) {
+#ifdef _WIN32
+    return _fseeki64(f, off, origin);
+#else
+    return fseeko(f, (off_t)off, origin);
+#endif
+}
+
+static std::string iso_norm_key(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        if (c == '\\') c = '/';
+        if (c == '/' && (out.empty() || out.back() == '/')) continue;
+        out.push_back((char)std::tolower(c));
+    }
+    while (!out.empty() && out.back() == '/') out.pop_back();
+    return out;
+}
+
+static uint32_t iso_u32le(const uint8_t* p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void iso_scan_dir(FILE* f, uint32_t lba, uint32_t len, const std::string& prefix) {
+    if (!len || len > 16u * 1024u * 1024u) return;
+    std::vector<uint8_t> buf(len);
+    if (iso_seek64(f, (int64_t)lba * 2048LL, SEEK_SET) != 0) return;
+    if (fread(buf.data(), 1, len, f) != len) return;
+    std::string pkey = iso_norm_key(prefix);
+    auto& parent = g_iso_nodes[pkey];
+    parent.is_dir = true;
+    size_t pos = 0;
+    while (pos < len) {
+        uint8_t rl = buf[pos];
+        if (rl == 0) {
+            pos = ((pos / 2048) + 1) * 2048;
+            continue;
+        }
+        if (pos + rl > len || rl < 34) break;
+        uint32_t elba = iso_u32le(&buf[pos + 2]);
+        uint32_t elen = iso_u32le(&buf[pos + 10]);
+        uint8_t flags = buf[pos + 25];
+        uint8_t nlen = buf[pos + 32];
+        if (pos + 33 + nlen <= len && !(nlen == 1 && (buf[pos + 33] == 0 || buf[pos + 33] == 1))) {
+            std::string raw((const char*)&buf[pos + 33], nlen);
+            size_t semi = raw.find(';');
+            if (semi != std::string::npos) raw.resize(semi);
+            if (!raw.empty()) {
+                bool is_dir = (flags & 2) != 0;
+                std::string full = prefix.empty() ? raw : (prefix + "/" + raw);
+                std::string key = iso_norm_key(full);
+                IsoNode node;
+                node.name = raw;
+                node.offset = (uint64_t)elba * 2048ULL;
+                node.size = elen;
+                node.is_dir = is_dir;
+                g_iso_nodes[key] = node;
+                g_iso_nodes[pkey].children.push_back(key);
+                if (is_dir && _stricmp(raw.c_str(), "PS3_UPDATE") != 0) {
+                    iso_scan_dir(f, elba, elen, full);
+                }
+            }
+        }
+        pos += rl;
+    }
+}
+
+static bool iso_vfs_init(void) {
+    if (g_iso_ready != 0) return g_iso_ready == 1;
+    std::lock_guard<std::mutex> lk(g_iso_init_mu);
+    if (g_iso_ready != 0) return g_iso_ready == 1;
+    const char* p = getenv("PS3_ISO_PATH");
+    if (!p || !*p) { g_iso_ready = -1; return false; }
+    FILE* f = fopen(p, "rb");
+    if (!f) { g_iso_ready = -1; return false; }
+    uint8_t pvd[2048];
+    if (iso_seek64(f, 0x8000, SEEK_SET) != 0 || fread(pvd, 1, sizeof pvd, f) != sizeof pvd || memcmp(pvd + 1, "CD001", 5) != 0) {
+        fclose(f);
+        g_iso_ready = -1;
+        return false;
+    }
+    g_iso_path = p;
+    uint32_t rlba = iso_u32le(pvd + 158);
+    uint32_t rlen = iso_u32le(pvd + 166);
+    iso_scan_dir(f, rlba, rlen, "");
+    fclose(f);
+    fprintf(stderr, "[fs] ISO9660 streaming VFS mounted: %s (%zu entries)\n", p, g_iso_nodes.size());
+    g_iso_ready = 1;
+    return true;
+}
+
+static const IsoNode* iso_lookup_guest(const char* gpath) {
+    if (!iso_vfs_init()) return nullptr;
+    const char* rel = nullptr;
+    if (strncmp(gpath, "/dev_bdvd/", 10) == 0) rel = gpath + 10;
+    else if (strcmp(gpath, "/dev_bdvd") == 0) rel = "";
+    else if (strncmp(gpath, "/app_home/", 10) == 0) rel = gpath + 10;
+    else if (strcmp(gpath, "/app_home") == 0) rel = "";
+    else return nullptr;
+    std::string k = iso_norm_key(rel);
+    auto it = g_iso_nodes.find(k);
+    if (it != g_iso_nodes.end()) return &it->second;
+    if (!k.empty() && k.rfind("ps3_game/", 0) != 0) {
+        auto it2 = g_iso_nodes.find("ps3_game/usrdir/" + k);
+        if (it2 != g_iso_nodes.end()) return &it2->second;
+        auto it3 = g_iso_nodes.find("ps3_game/" + k);
+        if (it3 != g_iso_nodes.end()) return &it3->second;
+    }
+    return nullptr;
+}
 /* Story-cutscene movies currently open (inFamous: movies/cutscene/*.bik other than the startup splash/logo
  * videos). The file stays open for exactly as long as the movie plays; rsx_ui_overlay.c hides the pause
  * watermark while this is non-zero, so it shows in menus and startup videos but not in cutscenes. */
@@ -173,12 +316,17 @@ static char  g_dir_path[FS_MAX][1024];   /* host path per open dir (for readdir 
 
 static int fd_alloc_file(FILE* f)
 {
-    for (int i = 3; i < FS_MAX; i++) if (!g_files[i] && !g_dirs[i]) { g_files[i] = f; return i; }
+    for (int i = 3; i < FS_MAX; i++) if (!g_files[i] && !g_dirs[i] && !g_iso_dir[i].active) { g_files[i] = f; return i; }
     return -1;
 }
 static int fd_alloc_dir(DIR* d)
 {
-    for (int i = 3; i < FS_MAX; i++) if (!g_files[i] && !g_dirs[i]) { g_dirs[i] = d; return i; }
+    for (int i = 3; i < FS_MAX; i++) if (!g_files[i] && !g_dirs[i] && !g_iso_dir[i].active) { g_dirs[i] = d; return i; }
+    return -1;
+}
+static int fd_alloc_iso_dir(void)
+{
+    for (int i = 3; i < FS_MAX; i++) if (!g_files[i] && !g_dirs[i] && !g_iso_dir[i].active) { g_iso_dir[i].active = true; return i; }
     return -1;
 }
 
@@ -189,6 +337,32 @@ static void cellFsOpen(ppu_context* ctx)
     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
     uint32_t flags  = (uint32_t)ctx->gpr[4];
     uint32_t fd_ptr = (uint32_t)ctx->gpr[5];
+
+    if ((flags & 0x3) == CELL_FS_O_RDONLY && iso_vfs_init() &&
+        (strncmp(gpath, "/dev_bdvd", 9) == 0 || strncmp(gpath, "/app_home", 9) == 0)) {
+        const IsoNode* node = iso_lookup_guest(gpath);
+        if (!node) {
+            ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT;
+            return;
+        }
+        if (node->is_dir) {
+            ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EISDIR;
+            return;
+        }
+        FILE* f = fopen(g_iso_path.c_str(), "rb");
+        if (!f) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+        int fd = fd_alloc_file(f);
+        if (fd < 0) { fclose(f); ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+        g_iso_fd[fd] = { true, node->offset, node->size, 0 };
+        iso_seek64(f, (int64_t)node->offset, SEEK_SET);
+        if (fd_ptr) vm_write32(fd_ptr, (uint32_t)fd);
+        strncpy(g_fd_path[fd], gpath, sizeof g_fd_path[fd] - 1);
+        g_fd_path[fd][sizeof g_fd_path[fd] - 1] = 0;
+        fprintf(stderr, "[fs] ISO open '%s' -> fd %d (size=%llu)\n", gpath, fd, (unsigned long long)node->size);
+        ctx->gpr[3] = CELL_OK;
+        return;
+    }
+
     host_path(hpath, sizeof hpath, gpath);
 
     /* NPDRM: see the note in sys_fs.c -- an EDAT is decrypted once into a cache
@@ -363,6 +537,7 @@ static void cellFsClose(ppu_context* ctx)
     if (fd >= 0 && fd < FS_MAX && g_files[fd]) {
         if (g_fd_usm[fd] && getenv("PS3_FSLOG_READS")) fprintf(stderr, "[USMRD] CLOSE usm fd=%d\n", fd);
         fclose(g_files[fd]); g_files[fd] = nullptr; g_fd_usm[fd] = 0;
+        g_iso_fd[fd] = {};
         if (g_fd_cut[fd]) { g_fd_cut[fd] = 0; if (g_fs_cutscene_open > 0) g_fs_cutscene_open--; }
     }
     ctx->gpr[3] = CELL_OK;
@@ -397,6 +572,21 @@ static void cellFsRead(ppu_context* ctx)
     uint64_t nbytes = ctx->gpr[5];
     uint32_t nread_ptr = (uint32_t)ctx->gpr[6];
     if (fd < 0 || fd >= FS_MAX || !g_files[fd]) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+    if (g_iso_fd[fd].active) {
+        if (ppu_vm_size && (uint64_t)buf + nbytes > ppu_vm_size) nbytes = ppu_vm_size - buf;
+        uint64_t rem = g_iso_fd[fd].pos < g_iso_fd[fd].size ? (g_iso_fd[fd].size - g_iso_fd[fd].pos) : 0;
+        if (nbytes > rem) nbytes = rem;
+        size_t n = 0;
+        if (nbytes > 0) {
+            fs_prefault(buf, nbytes);
+            iso_seek64(g_files[fd], (int64_t)(g_iso_fd[fd].base_off + g_iso_fd[fd].pos), SEEK_SET);
+            n = fread(vm_base + buf, 1, (size_t)nbytes, g_files[fd]);
+            g_iso_fd[fd].pos += n;
+        }
+        if (nread_ptr) vm_write64(nread_ptr, n);
+        ctx->gpr[3] = CELL_OK;
+        return;
+    }
     uint64_t raw_nbytes = ctx->gpr[5];
     long fpos_before = ftell(g_files[fd]);
     if (ppu_vm_size && (uint64_t)buf + nbytes > ppu_vm_size) nbytes = ppu_vm_size - buf;
@@ -557,6 +747,17 @@ static void cellFsLseek(ppu_context* ctx)
     uint32_t wh   = (uint32_t)ctx->gpr[5];
     uint32_t pos_ptr = (uint32_t)ctx->gpr[6];
     if (fd < 0 || fd >= FS_MAX || !g_files[fd]) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+    if (g_iso_fd[fd].active) {
+        int64_t next = (wh == CELL_FS_SEEK_END) ? ((int64_t)g_iso_fd[fd].size + off)
+                     : (wh == CELL_FS_SEEK_CUR) ? ((int64_t)g_iso_fd[fd].pos + off)
+                     : off;
+        if (next < 0) next = 0;
+        if ((uint64_t)next > g_iso_fd[fd].size) next = (int64_t)g_iso_fd[fd].size;
+        g_iso_fd[fd].pos = (uint64_t)next;
+        if (pos_ptr) vm_write64(pos_ptr, g_iso_fd[fd].pos);
+        ctx->gpr[3] = CELL_OK;
+        return;
+    }
     if (getenv("FS_CALLER")) { char w[64]="?"; ppu_guest_caller(w,sizeof w);
         fprintf(stderr, "[fs] lseek fd=%d off=%lld whence=%u  (by %s)\n", fd, (long long)off, wh, w); }
     int worigin = (wh == CELL_FS_SEEK_END) ? SEEK_END : (wh == CELL_FS_SEEK_CUR) ? SEEK_CUR : SEEK_SET;
@@ -591,6 +792,14 @@ static void cellFsStat(ppu_context* ctx)
     char gpath[1024], hpath[1100];
     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
     uint32_t sb = (uint32_t)ctx->gpr[4];
+    if (iso_vfs_init() && (strncmp(gpath, "/dev_bdvd", 9) == 0 || strncmp(gpath, "/app_home", 9) == 0)) {
+        const IsoNode* node = iso_lookup_guest(gpath);
+        if (!node) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return; }
+        uint32_t mode = node->is_dir ? (CELL_FS_S_IFDIR | 0x1FF) : (CELL_FS_S_IFREG | 0x1B6);
+        if (sb) write_stat(sb, mode, node->size);
+        ctx->gpr[3] = CELL_OK;
+        return;
+    }
     host_path(hpath, sizeof hpath, gpath);
     struct stat st;
     if (stat(hpath, &st) != 0) {
@@ -610,6 +819,11 @@ static void cellFsFstat(ppu_context* ctx)
     int fd      = (int)(uint32_t)ctx->gpr[3];
     uint32_t sb = (uint32_t)ctx->gpr[4];
     if (fd < 0 || fd >= FS_MAX || !g_files[fd]) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+    if (g_iso_fd[fd].active) {
+        if (sb) write_stat(sb, CELL_FS_S_IFREG | 0x1B6, g_iso_fd[fd].size);
+        ctx->gpr[3] = CELL_OK;
+        return;
+    }
     if (getenv("FS_CALLER")) { char w[64]="?"; ppu_guest_caller(w,sizeof w);
         fprintf(stderr, "[fs] fstat fd=%d  (by %s)\n", fd, w); }
     long cur = ftell(g_files[fd]);
@@ -638,6 +852,22 @@ static void cellFsOpendir(ppu_context* ctx)
     char gpath[1024], hpath[1100];
     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
     uint32_t fd_ptr = (uint32_t)ctx->gpr[4];
+    if (iso_vfs_init() && (strncmp(gpath, "/dev_bdvd", 9) == 0 || strncmp(gpath, "/app_home", 9) == 0)) {
+        const IsoNode* node = iso_lookup_guest(gpath);
+        if (!node || !node->is_dir) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return; }
+        int fd = fd_alloc_iso_dir();
+        if (fd < 0) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+        g_iso_dir[fd].entries.clear();
+        g_iso_dir[fd].idx = 0;
+        for (const auto& ck : node->children) {
+            auto it = g_iso_nodes.find(ck);
+            if (it != g_iso_nodes.end())
+                g_iso_dir[fd].entries.push_back({ it->second.name, it->second.is_dir });
+        }
+        if (fd_ptr) vm_write32(fd_ptr, (uint32_t)fd);
+        ctx->gpr[3] = CELL_OK;
+        return;
+    }
     host_path(hpath, sizeof hpath, gpath);
     DIR* d = opendir(hpath);
     if (getenv("PS3_FSLOG")) fprintf(stderr, "[fs] opendir '%s' -> %s\n", gpath, d ? "OK" : "ENOENT");
@@ -655,6 +885,23 @@ static void cellFsReaddir(ppu_context* ctx)
     int fd          = (int)(uint32_t)ctx->gpr[3];
     uint32_t dirent = (uint32_t)ctx->gpr[4];
     uint32_t nread_ptr = (uint32_t)ctx->gpr[5];
+    if (fd >= 0 && fd < FS_MAX && g_iso_dir[fd].active) {
+        if (g_iso_dir[fd].idx >= g_iso_dir[fd].entries.size()) {
+            if (nread_ptr) vm_write64(nread_ptr, 0);
+            ctx->gpr[3] = CELL_OK;
+            return;
+        }
+        const auto& ent = g_iso_dir[fd].entries[g_iso_dir[fd].idx++];
+        uint8_t type = ent.second ? CELL_FS_TYPE_DIR : CELL_FS_TYPE_REG;
+        size_t nl = ent.first.size(); if (nl > 255) nl = 255;
+        vm_base[dirent + 0] = type;
+        vm_base[dirent + 1] = (uint8_t)nl;
+        for (size_t i = 0; i < nl; i++) vm_base[dirent + 2 + i] = (uint8_t)ent.first[i];
+        vm_base[dirent + 2 + nl] = 0;
+        if (nread_ptr) vm_write64(nread_ptr, 0x102);
+        ctx->gpr[3] = CELL_OK;
+        return;
+    }
     if (fd < 0 || fd >= FS_MAX || !g_dirs[fd]) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
     struct dirent* e = readdir(g_dirs[fd]);
     if (!e) { if (nread_ptr) vm_write64(nread_ptr, 0); ctx->gpr[3] = CELL_OK; return; }
@@ -674,6 +921,13 @@ static void cellFsReaddir(ppu_context* ctx)
 static void cellFsClosedir(ppu_context* ctx)
 {
     int fd = (int)(uint32_t)ctx->gpr[3];
+    if (fd >= 0 && fd < FS_MAX && g_iso_dir[fd].active) {
+        g_iso_dir[fd].entries.clear();
+        g_iso_dir[fd].idx = 0;
+        g_iso_dir[fd].active = false;
+        ctx->gpr[3] = CELL_OK;
+        return;
+    }
     if (fd >= 0 && fd < FS_MAX && g_dirs[fd]) { closedir(g_dirs[fd]); g_dirs[fd] = nullptr; }
     ctx->gpr[3] = CELL_OK;
 }

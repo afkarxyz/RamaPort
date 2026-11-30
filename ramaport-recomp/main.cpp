@@ -265,6 +265,27 @@ static void derive_vfs_root(const char* eboot)
  * Guest VM
  * -----------------------------------------------------------------------*/
 #ifdef _WIN32
+#include <dbghelp.h>
+static LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep)
+{
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    ULONG_PTR addr = ep->ExceptionRecord->ExceptionInformation[1];
+    ULONG_PTR rip = ep->ContextRecord->Rip;
+    HMODULE mod = GetModuleHandleA(NULL);
+    SymInitialize(GetCurrentProcess(), NULL, TRUE);
+    char symbuf[sizeof(SYMBOL_INFO) + 256];
+    SYMBOL_INFO* sym = (SYMBOL_INFO*)symbuf;
+    sym->SizeOfStruct = sizeof(SYMBOL_INFO);
+    sym->MaxNameLen = 255;
+    DWORD64 disp = 0;
+    const char* name = SymFromAddr(GetCurrentProcess(), rip, &disp, sym) ? sym->Name : "??";
+    fprintf(stderr, "\n[CRASH] code=0x%08lX rip=0x%016llX (+0x%llX %s+0x%llX) fault=0x%016llX vm_base=%p\n",
+            code, (unsigned long long)rip, (unsigned long long)(rip - (ULONG_PTR)mod),
+            name, (unsigned long long)disp, (unsigned long long)addr, (void*)vm_base);
+    fflush(stderr);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
 /* Demand-paging for the flat VM: reserve the whole 4 GB guest space, which
  * costs no commit, and commit each 64 KB page on first access. Every 32-bit
  * guest offset is then valid, so a garbage guest pointer reads zero instead of
@@ -287,6 +308,7 @@ static LONG WINAPI vm_commit_veh(EXCEPTION_POINTERS* ep)
 static bool alloc_guest_vm(void)
 {
 #ifdef _WIN32
+    SetUnhandledExceptionFilter(crash_filter);
     AddVectoredExceptionHandler(1, vm_commit_veh);
     vm_base = (uint8_t*)VirtualAlloc(NULL, VM_SIZE, MEM_RESERVE, PAGE_READWRITE);
     ppu_vm_size = 0;              /* the whole space is backed; no OOB guard needed */

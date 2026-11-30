@@ -16,11 +16,11 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rune::{
-    Align, App as RuneApp, AppHandle, AppSpec, Cx, El, Image, ImageCache, Spring, SurfaceFit,
-    TextEdit, Transition, WindowHandle, WindowOptions, col, el, row, text,
+    Align, App as RuneApp, AppHandle, AppSpec, Cx, El, Image, ImageCache, Spring, SpringPair,
+    SurfaceFit, TextEdit, Transition, WindowHandle, WindowOptions, col, el, row, text,
 };
 
-use crate::astryx::{Kit, WindowButtons};
+use crate::astryx::{Kit, Tab, WindowButtons};
 use crate::kit::{self as ui, Placement};
 
 const SIZES: &[(&str, &str)] = &[
@@ -898,33 +898,34 @@ fn choice(
     )
 }
 
-const SELECT_WIDTH: f32 = 200.0;
+const SELECT_WIDTH: f32 = 176.0;
+
+fn enter_only(transition: Transition) -> Transition {
+    transition.springs(SpringPair::new(Spring::new(0.2, 0.0), Spring::NONE))
+}
 
 fn settings(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
     let playing = app.playing;
     let owned = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<String>>();
 
-    let tab_items = [
-        ("Graphics", "tab-graphics", SettingsTab::Graphics),
-        ("Gameplay", "tab-gameplay", SettingsTab::Gameplay),
-        ("System", "tab-system", SettingsTab::System),
+    let group_tabs = [SettingsTab::Graphics, SettingsTab::Gameplay, SettingsTab::System];
+    let tab_items = vec![
+        Tab::new("Display & Graphics"),
+        Tab::new("Gameplay & Input"),
+        Tab::new("Source & System"),
     ];
-    let tabs = row().key("settings-tabs").gap(6.0).children(tab_items.into_iter().map(|(label, key, tab)| {
-        let variant = if app.settings_tab == tab { ui::Variant::Secondary } else { ui::Variant::Ghost };
-        ui::button(
-            kit,
-            key,
-            label,
-            None,
-            variant,
-            ui::Size::Regular,
-            false,
-            press(move |app| {
-                app.settings_tab = tab;
-                app.open_select = None;
-            }),
-        )
-    }));
+    let current_tab = group_tabs.iter().position(|tab| *tab == app.settings_tab).unwrap_or(0);
+    let tab_bar = astryx::tabs(
+        kit,
+        "settings-group-tabs",
+        "Settings groups",
+        tab_items,
+        current_tab,
+        move |app: &mut App, i| {
+            app.settings_tab = group_tabs[i];
+            app.open_select = None;
+        },
+    );
 
     let body = match app.settings_tab {
         SettingsTab::Graphics => {
@@ -941,6 +942,40 @@ fn settings(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
                 .iter()
                 .find(|(k, _)| *k == app.settings.aniso)
                 .map_or("16× Anisotropic", |(_, l)| *l);
+
+            let preset_btn = |key: &'static str, label: &'static str, sz: &'static str, scale: &'static str, aniso: &'static str, sh: bool| {
+                ui::button(
+                    kit,
+                    key,
+                    label,
+                    None,
+                    ui::Variant::Secondary,
+                    ui::Size::Regular,
+                    playing,
+                    press(move |app| {
+                        app.settings.size = sz.to_owned();
+                        app.settings.render_scale = scale.to_owned();
+                        app.settings.aniso = aniso.to_owned();
+                        app.settings.shadows = sh;
+                        app.settings.mipmaps = true;
+                        app.settings.rate = "60 FPS".to_owned();
+                        app.status = format!("Applied {label} Preset");
+                        app.error = false;
+                    }),
+                )
+            };
+            let presets = astryx::action_card(
+                kit,
+                "presets",
+                "Graphics Presets",
+                "Quickly configure resolution, internal scaling, filtering and shadows.",
+                vec![
+                    preset_btn("preset-perf", "Performance", "1280x720", "1", "4", false),
+                    preset_btn("preset-balanced", "Balanced", "1920x1080", "1.5", "8", true),
+                    preset_btn("preset-ultra", "Ultra", "2560x1440", "2", "16", true),
+                    preset_btn("preset-4k", "4K", "3840x2160", "3", "16", true),
+                ],
+            );
 
             let mode = choice(app, kit, "mode-select", "Display Mode", &app.settings.mode, &owned(MODES), |app, chosen| {
                 app.settings.mode = chosen.to_owned()
@@ -998,10 +1033,19 @@ fn settings(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
                 .child(astryx::field_row(kit, "Performance HUD (F1)", "", perf_hud));
 
             col()
+                .key("settings-graphics-content")
                 .w_full()
-                .gap(20.0)
-                .pb(20.0)
-                .child(row().w_full().gap(24.0).child(display).child(ui::v_divider(kit)).child(rendering))
+                .gap(16.0)
+                .child(presets.key("presets-card"))
+                .child(
+                    row()
+                        .key("graphics-columns")
+                        .w_full()
+                        .gap(24.0)
+                        .child(display.key("graphics-left"))
+                        .child(ui::v_divider(kit).key("graphics-col-divider"))
+                        .child(rendering.key("graphics-right")),
+                )
         }
         SettingsTab::Gameplay => {
             let slide_labels: Vec<String> = SLIDESHOW_INTERVALS.iter().map(|(_, l)| (*l).to_owned()).collect();
@@ -1041,9 +1085,9 @@ fn settings(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
                 .child(astryx::field_row(kit, "Merge Controllers on Port 1", "", merge_p0));
 
             col()
+                .key("settings-gameplay-content")
                 .w_full()
-                .gap(20.0)
-                .pb(20.0)
+                .gap(16.0)
                 .child(row().w_full().gap(24.0).child(general).child(ui::v_divider(kit)).child(input))
         }
         SettingsTab::System => {
@@ -1073,71 +1117,73 @@ fn settings(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
                     )
                     .child(row().w_full().center_y().gap(8.0).child(source_input).child(source_actions(app, kit))),
             );
-            let tools = astryx::card(
+            let saves_card = astryx::action_card(
                 kit,
-                "data-tools",
-                col()
-                    .w_full()
-                    .gap(10.0)
-                    .child(text("Data & Diagnostics").font(kit.ty.ui_medium).color(kit.c.text_strong))
-                    .child(
-                        text("Inspect saves, runtime logs, or clear compiled D3D12 shader cache.")
-                            .font(kit.ty.small)
-                            .color(kit.c.text_muted),
-                    )
-                    .child(
-                        row()
-                            .gap(8.0)
-                            .center_y()
-                            .child(ui::button(
-                                kit,
-                                "open-saves",
-                                "Open Save Folder",
-                                Some(&icons::FOLDER_OPEN),
-                                ui::Variant::Secondary,
-                                ui::Size::Regular,
-                                false,
-                                press(|_| open_in_shell(&savedata_dir())),
-                            ))
-                            .child(ui::button(
-                                kit,
-                                "open-log",
-                                "Open Game Log",
-                                None,
-                                ui::Variant::Secondary,
-                                ui::Size::Regular,
-                                false,
-                                press(|app| {
-                                    let log = profile_dir().join("game.log");
-                                    if log.is_file() {
-                                        open_in_shell(&log);
-                                    } else {
-                                        open_in_shell(&profile_dir());
-                                        app.status = "No game.log yet — opened profile folder".to_owned();
-                                        app.error = false;
-                                    }
-                                }),
-                            ))
-                            .child(ui::button(
-                                kit,
-                                "clear-shaders",
-                                "Clear Shader Cache",
-                                Some(&astryx::icons::ROTATE_CCW),
-                                ui::Variant::Secondary,
-                                ui::Size::Regular,
-                                playing,
-                                press(|app| {
-                                    if let Some(sc) = shadercache_dir() {
-                                        let _ = fs::remove_dir_all(&sc);
-                                        let _ = fs::create_dir_all(&sc);
-                                        app.status = "Shader cache cleared".to_owned();
-                                        app.error = false;
-                                    }
-                                }),
-                            )),
-                    ),
+                "savedata",
+                "Save Data",
+                "Browse or back up your Cars: Race-O-Rama save slots (BLUS30319).",
+                vec![ui::button(
+                    kit,
+                    "open-saves",
+                    "Open Save Folder",
+                    Some(&icons::FOLDER_OPEN),
+                    ui::Variant::Secondary,
+                    ui::Size::Regular,
+                    false,
+                    press(|_| open_in_shell(&savedata_dir())),
+                )],
             );
-            col().w_full().gap(16.0).pb(20.0).child(source).child(tools)
+            let diag_card = astryx::action_card(
+                kit,
+                "diagnostics",
+                "Diagnostics & Shader Cache",
+                "Open game.log for troubleshooting or clear compiled D3D12 shader cache.",
+                vec![
+                    ui::button(
+                        kit,
+                        "open-log",
+                        "Open Game Log",
+                        Some(&icons::FOLDER_OPEN),
+                        ui::Variant::Secondary,
+                        ui::Size::Regular,
+                        false,
+                        press(|app| {
+                            let log = profile_dir().join("game.log");
+                            if log.is_file() {
+                                open_in_shell(&log);
+                            } else {
+                                open_in_shell(&profile_dir());
+                                app.status = "No game.log yet — opened profile folder".to_owned();
+                                app.error = false;
+                            }
+                        }),
+                    ),
+                    ui::button(
+                        kit,
+                        "clear-shaders",
+                        "Clear Shader Cache",
+                        Some(&astryx::icons::ROTATE_CCW),
+                        ui::Variant::Secondary,
+                        ui::Size::Regular,
+                        playing,
+                        press(|app| {
+                            if let Some(sc) = shadercache_dir() {
+                                let _ = fs::remove_dir_all(&sc);
+                                let _ = fs::create_dir_all(&sc);
+                                app.status = "Shader cache cleared".to_owned();
+                                app.error = false;
+                            }
+                        }),
+                    ),
+                ],
+            );
+            col()
+                .key("settings-system-content")
+                .w_full()
+                .gap(12.0)
+                .child(source.key("source-card"))
+                .child(saves_card.key("saves-card"))
+                .child(diag_card.key("diag-card"))
         }
     };
 
@@ -1193,9 +1239,14 @@ fn settings(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
         .gap(14.0)
         .px(astryx::layout::PAGE_INSET)
         .pt(20.0)
-        .child(astryx::page_header(kit, "Settings", "Graphics, gameplay, input and system options.", vec![actions]))
-        .child(tabs)
-        .child(ui::scroll_area(kit, scroll_key, body))
+        .transition(Transition::none())
+        .child(astryx::page_header(kit, "Settings", "Graphics, gameplay, input and the game source.", vec![actions]))
+        .child(tab_bar)
+        .child(
+            ui::scroll_area(kit, scroll_key, body.pb(12.0)).transition(enter_only(
+                Transition::offset(0.0, 8.0).combined(Transition::opacity()),
+            )),
+        )
 }
 
 fn footer(app: &App, kit: &Kit) -> El {
@@ -1328,10 +1379,10 @@ fn main() {
     rune::set_app_icon_resource(1);
     let spec = AppSpec {
         setup: Some(App::setup),
-        min_size: Some((860.0, 520.0)),
+        min_size: Some((860.0, 525.0)),
         ..AppSpec::new(
             "RamaPort",
-            (960.0, 580.0),
+            (1024.0, 600.0),
             || unreachable!("initialized via init()"),
             view,
         )

@@ -2956,7 +2956,8 @@ static void gcm_flip_note_into_fifo(u32 bufferId)
     vm_write32(cur, GCM_FLIP_NOTE | (bufferId & 7u));
     vm_write32(ctx + 8, cur + 4);
 }
-static s32 gcm_flip_request(u32 bufferId, int in_fifo)
+enum gcm_flip_submission { GCM_IMMEDIATE, GCM_QUEUED, GCM_CONFIRM_PREPARED };
+static s32 gcm_flip_request(u32 bufferId, enum gcm_flip_submission submission)
 {
     hz_guest_flip();   /* v225A */
     if (bufferId < CELL_GCM_MAX_DISPLAY_BUFFER_NUM && s_display_buffer_set[bufferId])
@@ -3040,14 +3041,17 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
 
     /* in_fifo: the flip sits in the command stream as a GCM_FLIP_MARKER, and
      * the drain does this half when it reaches it (see the 0xFEAD case). */
-    if (!in_fifo) {
+    if (submission == GCM_IMMEDIATE) {
         s_current_display_buffer_id = bufferId;
         s_flip_request_count++;
         __atomic_store_n(&s_flip_pending, 1, __ATOMIC_RELEASE);
     }
     /* Flip requested but not yet shown: a subsequent cellGcmSetWaitFlip blocks
      * until the present thread's cellGcmTickFlip marks it done (vsync). */
-    s_flip_status = CELL_GCM_FLIP_STATUS_WAITING;
+    /* A prepared flip was armed by ResetFlipStatus and completed at its FIFO
+     * marker. Its later Immediate call must not re-arm a completed swap. */
+    if (submission != GCM_CONFIRM_PREPARED)
+        s_flip_status = CELL_GCM_FLIP_STATUS_WAITING;
     s_last_flip_time = get_timestamp_ns();
 
     /* Invoke via OPD resolution, not a raw call into guest code.
@@ -3069,7 +3073,7 @@ s32 cellGcmSetFlipCommand(u32 bufferId)
 {
     if (bufferId < CELL_GCM_MAX_DISPLAY_BUFFER_NUM && s_display_buffer_set[bufferId])
         gcm_flip_note_into_fifo(bufferId);   /* v62 */
-    return gcm_flip_request(bufferId, 0);
+    return gcm_flip_request(bufferId, GCM_IMMEDIATE);
 }
 
 /* The real _cellGcmSetFlipCommand appends the flip to the command buffer, so
@@ -3855,7 +3859,7 @@ s32 cellGcmSetDefaultFifoSize(u32 size)
 s32 _cellGcmSetFlipCommand(void* ctx, u32 bufferId)
 {
     if (gcm_flip_into_fifo((u32)(uintptr_t)ctx, bufferId))
-        return gcm_flip_request(bufferId, 1);
+        return gcm_flip_request(bufferId, GCM_QUEUED);
     s_flip_note_ctx = (u32)(uintptr_t)ctx;   /* v62 */
     s32 r = cellGcmSetFlipCommand(bufferId);
     s_flip_note_ctx = 0;
@@ -4092,7 +4096,7 @@ s32 cellGcmSetFlipImmediate(u32 bufferId)
             u32 bit = 1u << bufferId;
             queued = (__atomic_fetch_and(&s_prepared_flip_mask, ~bit, __ATOMIC_ACQ_REL) & bit) != 0;
         }
-        return gcm_flip_request(bufferId, queued);
+        return gcm_flip_request(bufferId, queued ? GCM_CONFIRM_PREPARED : GCM_IMMEDIATE);
     }
     return cellGcmSetFlipCommand(bufferId);
 }

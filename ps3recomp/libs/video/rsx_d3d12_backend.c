@@ -7706,23 +7706,7 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                if (lock < 0) { const char* le = getenv("DBG_LOCK"); lock = le ? atoi(le) : 0; }
                if (lock && s_lock_valid) { ux = s_lock_x; uy = s_lock_y; }
                vpx[0] = k; vpx[1] = k; vpx[4] = -ux * k; vpx[5] = -uy * k; } }
-    /* Ultrawide Hor+ aspect correction & Camera FOV (RAMAPORT_FOV, 0.80..1.30):
-     * Applied to 3D perspective draws (depth test enabled) so fullscreen post-process
-     * quads and 2D overlays keep covering the full viewport cleanly. */
-    {
-        static float s_fov = -1.0f;
-        if (s_fov < 0.0f) {
-            const char* fe = getenv("RAMAPORT_FOV");
-            float v = fe ? (float)atof(fe) : 1.0f;
-            if (!(v >= 0.70f && v <= 1.50f)) v = 1.0f;
-            s_fov = v;
-        }
-        if (st && st->depth_test_enable && (s_aspect_scale < 0.999f || fabsf(s_fov - 1.0f) > 0.001f)) {
-            float inv_fov = 1.0f / s_fov;
-            vpx[0] *= s_aspect_scale * inv_fov;
-            vpx[1] *= inv_fov;
-        }
-    }
+    /* RamaPort applies its view settings in the guest camera, before culling. */
 
 #ifdef PS3RECOMP_DLSS
     if (dr && dlss_hooks_on()) {   /* DLAA: camera tracking / probe see the unjittered epilogue, then the scene draws get the jitter */

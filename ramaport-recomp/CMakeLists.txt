@@ -62,6 +62,20 @@ if(NOT RECOMP_SOURCES)
         "lifted functions and the function table live in those; without them "
         "there is nothing to run.")
 endif()
+# The title's camera and flip routines are direct calls within the lifted code.
+# Stage only their translation unit, keeping the private lifter output reusable.
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+foreach(unit IN ITEMS 001 002)
+    set(display_lift "${RECOMP_DIR}/ppu_recomp_${unit}.cpp")
+    set(patched_display_lift "${CMAKE_CURRENT_BINARY_DIR}/ramaport_display_${unit}.cpp")
+    add_custom_command(OUTPUT "${patched_display_lift}"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/patch_camera_and_flip.py"
+                "${display_lift}" "${patched_display_lift}" "${unit}"
+        DEPENDS "${display_lift}" "${CMAKE_CURRENT_SOURCE_DIR}/patch_camera_and_flip.py"
+        VERBATIM)
+    list(REMOVE_ITEM RECOMP_SOURCES "${display_lift}")
+    list(APPEND RECOMP_SOURCES "${patched_display_lift}")
+endforeach()
 list(LENGTH RECOMP_SOURCES RECOMP_SOURCE_COUNT)
 message(STATUS "Lifted sources:  ${RECOMP_SOURCE_COUNT} file(s)")
 
@@ -183,6 +197,7 @@ if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ramaport.rc")
 endif()
 
 add_executable(${PROJECT_NAME}
+    title_display.cpp
     main.cpp
     stubs.cpp
     ${PS3RECOMP_SCAFFOLD}

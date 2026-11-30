@@ -1179,14 +1179,20 @@ fn random_backdrop_index(count: usize) -> usize {
     nanos % count
 }
 
+// Development builds may live under dist/ or Cargo's target directory.
+fn checkout_root(exe_dir: &Path) -> Option<&Path> {
+    exe_dir.ancestors().find(|root| {
+        root.join("launcher/ramaport/Cargo.toml").is_file()
+            && root.join("ramaport-recomp/CMakeLists.txt").is_file()
+    })
+}
+
 fn find_rpcs3_exe() -> Option<PathBuf> {
-    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    let candidates = [
-        exe_dir.join("tools\\rpcs3\\rpcs3.exe"),
-        exe_dir.join("..\\..\\..\\out\\tools\\rpcs3\\rpcs3.exe"),
-        PathBuf::from(r"H:\Dev\RamaPort\out\tools\rpcs3\rpcs3.exe"),
-    ];
-    candidates.into_iter().find(|p| p.is_file())
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    std::iter::once(dir.join("tools/rpcs3/rpcs3.exe"))
+        .chain(checkout_root(dir).map(|root| root.join("out/tools/rpcs3/rpcs3.exe")))
+        .find(|p| p.is_file())
 }
 
 fn decrypt_iso_binary(
@@ -1244,25 +1250,23 @@ fn is_valid_game_dir(base: &Path) -> bool {
 }
 
 fn auto_detect_game_dir() -> Option<PathBuf> {
-    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    let candidates = [
-        exe_dir.join("game"),
-        exe_dir.join("..\\..\\..\\out\\game"),
-        PathBuf::from(r"H:\Dev\RamaPort\out\game"),
-    ];
-    candidates.into_iter().find(|p| is_valid_game_dir(p))
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    std::iter::once(dir.join("game"))
+        .chain(checkout_root(dir).map(|root| root.join("out/game")))
+        .find(|p| is_valid_game_dir(p))
 }
 
 fn find_game_exe() -> Option<PathBuf> {
-    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    let candidates = [
-        exe_dir.join("RamaPort.Runtime").join("RamaPortGame.exe"),
-        exe_dir.join("RamaPort.Runtime").join("bin").join("RamaPortGame.exe"),
-        exe_dir.join("RamaPortGame.exe"),
-        exe_dir.join("..\\..\\..\\ramaport-recomp\\build\\RamaPortGame.exe"),
-        PathBuf::from(r"H:\Dev\RamaPort\ramaport-recomp\build\RamaPortGame.exe"),
-    ];
-    candidates.into_iter().find(|p| p.is_file())
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    [
+        dir.join("RamaPort.Runtime/RamaPortGame.exe"),
+        dir.join("RamaPort.Runtime/bin/RamaPortGame.exe"),
+        dir.join("RamaPortGame.exe"),
+    ].into_iter()
+        .chain(checkout_root(dir).map(|root| root.join("ramaport-recomp/build/RamaPortGame.exe")))
+        .find(|p| p.is_file())
 }
 
 fn open_in_shell(path: &Path) {
@@ -1376,9 +1380,11 @@ fn builtin_save_template() -> Option<PathBuf> {
                 .join("BLUS30319-0"),
         );
     }
-    candidates.push(PathBuf::from(
-        r"H:\Dev\RamaPort\dist\RamaPort\RamaPort.Runtime\saves\builtin_100\BLUS30319-0",
-    ));
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(root) = exe.parent().and_then(checkout_root)
+    {
+        candidates.push(root.join("dist/RamaPort/RamaPort.Runtime/saves/builtin_100/BLUS30319-0"));
+    }
     candidates
         .into_iter()
         .find(|p| p.join("0_DATA.DAT").is_file() && p.join("0_HEADER.DAT").is_file())

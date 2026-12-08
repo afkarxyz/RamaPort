@@ -874,10 +874,13 @@ extern "C" void ps3_hle_call_impl(uint32_t nid, ppu_context* ctx)   /* v213: wra
  * build without it still links (no HLE registered -> imports log + return 0). */
 extern "C" void ppu_hle_register_all(void) __attribute__((weak));
 extern "C" void ppu_hle_register_all(void) {}
+extern "C" void cellSaveData_register_ctx_handlers(void) __attribute__((weak));
+extern "C" void cellSaveData_register_ctx_handlers(void) {}
 
 extern "C" void ppu_hle_init(void)
 {
     ppu_hle_register_all();
+    cellSaveData_register_ctx_handlers();
 
     /* The generated registration unit is per-game and easy to leave out: the
      * weak stub above means a build without it links and starts, then fails

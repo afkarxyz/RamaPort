@@ -1143,25 +1143,26 @@ impl App {
                 cmd.env("RAMAPORT_KEY_REMAP", kmap.join(","));
             }
         }
-        if let Some(slot) = self.slots.iter().find(|s| s.id == self.settings.save_slot)
-            && slot.id != "default"
-        {
-            if slot.builtin
-                && let Some(tpl) = builtin_save_template()
-            {
-                if !slot.root.join("BLUS30319-0").join("0_DATA.DAT").is_file() {
-                    let _ = copy_save_dir(&tpl, &slot.root.join("BLUS30319-0"));
-                }
-                if !slot.root.join("NPWR00798.json").is_file()
-                    && let Some(tpl_trophy) = tpl.parent().map(|p| p.join("NPWR00798.json"))
-                    && tpl_trophy.is_file()
+        if let Some(slot) = self.slots.iter().find(|s| s.id == self.settings.save_slot) {
+            if slot.id != "default" {
+                if slot.builtin
+                    && let Some(tpl) = builtin_save_template()
                 {
-                    let _ = fs::copy(&tpl_trophy, slot.root.join("NPWR00798.json"));
+                    let save_dir = self.region.save_name();
+                    if !slot.root.join(save_dir).join("0_DATA.DAT").is_file() {
+                        let _ = copy_save_dir(&tpl, &slot.root.join(save_dir));
+                    }
+                    if !slot.root.join("NPWR00798.json").is_file()
+                        && let Some(tpl_trophy) = tpl.parent().map(|p| p.join("NPWR00798.json"))
+                        && tpl_trophy.is_file()
+                    {
+                        let _ = fs::copy(&tpl_trophy, slot.root.join("NPWR00798.json"));
+                    }
                 }
+                cmd.env("TROPHY_ROOT", &slot.root);
             }
             let _ = fs::create_dir_all(&slot.root);
             cmd.env("SAVEDATA_ROOT", &slot.root);
-            cmd.env("TROPHY_ROOT", &slot.root);
         }
         if let Some(iso) = &files.iso {
             cmd.env("PS3_ISO_PATH", iso);
@@ -1335,13 +1336,14 @@ fn savedata_dir() -> PathBuf {
     if let Some(exe) = find_game_exe()
         && let Some(dir) = exe.parent()
     {
-        let d = dir.join("gamedata").join("dev_hdd0").join("home").join("00000001").join("savedata");
-        if d.is_dir() {
-            return d;
-        }
-        return dir.join("gamedata");
+        return dir
+            .join("gamedata")
+            .join("dev_hdd0")
+            .join("home")
+            .join("00000001")
+            .join("savedata");
     }
-    profile_dir()
+    profile_dir().join("savedata")
 }
 
 fn shadercache_dir() -> Option<PathBuf> {

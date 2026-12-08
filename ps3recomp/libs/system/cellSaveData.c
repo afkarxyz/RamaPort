@@ -442,6 +442,8 @@ static s32 dispatch_func_select(uint32_t func_opd, const CellSaveDataDirList* di
     return result;
 }
 
+static void read_param_sfo(const char* save_path, CellSaveDataSystemFileParam* param);
+
 /* Enumerate save directories matching a prefix. Returns count, fills dirList up to max. */
 static u32 enumerate_save_dirs(const char* prefix, CellSaveDataDirList* dirList, u32 max)
 {
@@ -470,10 +472,18 @@ static u32 enumerate_save_dirs(const char* prefix, CellSaveDataDirList* dirList,
                 continue;
             if (prefix && prefix[0] && strncmp(fd.cFileName, prefix, strlen(prefix)) != 0)
                 continue;
+            char full[1024];
+            snprintf(full, sizeof(full), "%s\\%s", s_save_root, fd.cFileName);
+            if (!dir_has_save(full))
+                continue;
             if (count < max && dirList) {
                 memset(&dirList[count], 0, sizeof(CellSaveDataDirList));
                 strncpy(dirList[count].dirName, fd.cFileName,
                         CELL_SAVEDATA_DIRNAME_SIZE - 1);
+                CellSaveDataSystemFileParam sfo;
+                read_param_sfo(full, &sfo);
+                strncpy(dirList[count].listParam, sfo.listParam,
+                        CELL_SAVEDATA_SYSP_LPARAM_SIZE - 1);
             }
             count++;
         } while (FindNextFileA(hFind, &fd));
@@ -1670,6 +1680,8 @@ void cellSaveData_register_ctx_handlers(void)
      * before the generic table. */
     ps3_hle_register_ctx(0xCDC6AEFDu, "cellSaveDataUserAutoLoad",
                          hle_cellSaveDataUserAutoLoad);
+    ps3_hle_register_ctx(0x21425307u, "cellSaveDataListAutoLoad",
+                         ps3_savedata_list_auto_load);
     ps3_hle_register_ctx(0x4DD03A4Eu, "cellSaveDataListAutoSave",
                          hle_cellSaveDataListAutoSave);
 }

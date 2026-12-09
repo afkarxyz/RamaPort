@@ -551,6 +551,9 @@ static inline float ld_be_f32(const float* p)
     v = (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24);
     float f;
     memcpy(&f, &v, 4);
+    /* Guard against non-finite guest DSP/Doppler samples (NaN/Inf), which would
+     * otherwise bypass the [-1, 1] clipper and poison PLC, WSOLA, and WASAPI. */
+    if (!isfinite(f)) return 0.0f;
     return f;
 }
 
@@ -651,7 +654,7 @@ static int audio_sent_on(void)
 static int audio_stall_max(void)
 {
     static int m = -1;
-    if (m < 0) { const char* e = getenv("AUDIO_STALL_MAX"); m = e ? atoi(e) : 24; if (m < 0) m = 0; }
+    if (m < 0) { const char* e = getenv("AUDIO_STALL_MAX"); m = e ? atoi(e) : 6; if (m < 0) m = 0; }
     return m;
 }
 static int audio_block_unwritten(const float* src, u32 nfloats)
@@ -981,8 +984,11 @@ static void audio_mix_one_block(void)
         }
     }
     for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) {
-        if (s_mix_buffer[i] > 1.0f) s_mix_buffer[i] = 1.0f;
-        if (s_mix_buffer[i] < -1.0f) s_mix_buffer[i] = -1.0f;
+        float s = s_mix_buffer[i];
+        if (!isfinite(s)) s = 0.0f;
+        else if (s > 1.0f) s = 1.0f;
+        else if (s < -1.0f) s = -1.0f;
+        s_mix_buffer[i] = s;
     }
 }
 
@@ -1326,7 +1332,14 @@ static void audio_mix_loop_paced(void)
         if (primed) audio_feed_device(1);
 
         audio_notify_event_queues();
-        next += blk_ns;
+        if (eager) {
+            /* Keep the clock tick anchored near wall time during eager bursts so a
+             * sudden streaming/producer pause does not cause a multi-block notification
+             * blackout while waiting for `now` to catch up to `next`. */
+            next = now + blk_ns;
+        } else {
+            next += blk_ns;
+        }
 
         { static int on = -1; if (on < 0) on = getenv("AUDIO_RATE") ? 1 : 0;
           if (on && now - stat_t0 >= 5000000000ull) {

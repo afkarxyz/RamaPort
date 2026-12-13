@@ -500,13 +500,17 @@ int main(int argc, char** argv)
         _putenv("LOD_DIST_SCALE=1");
     if (!getenv("CULL_VP_SCALE"))
         _putenv("CULL_VP_SCALE=0");
-    /* Disable inFamous-specific WSOLA time-stretcher (AUDIO_STRETCH): its default
-     * st_lo=12 exceeds prime=8, causing continuous 16 ms granular WSOLA stretching
-     * that garbles voicelines and engine audio in Cars: Race-O-Rama (#2). */
+    /* Disable inFamous-specific WSOLA time-stretcher (AUDIO_STRETCH) and PLC mode-3
+     * block-repeating, and give the audio mixer a deeper 75 ms buffer + 40 ms elastic
+     * wait so late MultiStream SPU blocks arrive cleanly instead of garbling (#2). */
     if (!getenv("AUDIO_STRETCH"))
         _putenv("AUDIO_STRETCH=0");
     if (!getenv("AUDIO_PREPAD"))
-        _putenv("AUDIO_PREPAD=10");
+        _putenv("AUDIO_PREPAD=14");
+    if (!getenv("AUDIO_ELASTIC_US"))
+        _putenv("AUDIO_ELASTIC_US=40000");
+    if (!getenv("AUDIO_PLC_MODE"))
+        _putenv("AUDIO_PLC_MODE=1");
     if (!getenv("GCM_REF_GAP_US"))
         _putenv("GCM_REF_GAP_US=10");
     if (!getenv("GCM_INDEX_SETUP"))

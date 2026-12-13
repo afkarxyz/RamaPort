@@ -356,9 +356,9 @@ static int audio_backend_init(void)
     wfx.nAvgBytesPerSec = wfx.nSamplesPerSec * wfx.nBlockAlign;
     wfx.cbSize          = 0;
 
-    /* 60 ms. The device reads its buffer in period-sized chunks (~10 ms); with
-     * only 20 ms of room the clock-paced feeder below had to drop blocks. */
-    REFERENCE_TIME buf_duration = 600000; /* 60ms in 100ns units */
+    /* 120 ms. Generous shared-mode buffer so larger jitter pre-pads (e.g. 75 ms)
+     * and elastic waits for late SPU audio blocks never overflow or starve WASAPI. */
+    REFERENCE_TIME buf_duration = 1200000; /* 120ms in 100ns units */
     s_wasapi_event = CreateEventW(NULL, FALSE, FALSE, NULL);
 
     /* Most to least preferred. The no-convert entries keep the old behaviour

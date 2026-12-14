@@ -167,9 +167,44 @@ extern "C" void ps3_load_prx_modules(void)
     ps3_hle_register_ctx(0x45FE2FCEu, "_sys_spu_printf_initialize", hle_sys_spu_printf_initialize);
 }
 
+static void patch_stunt_mater_lua_dt_formats(void)
+{
+    /* Mater The Greater (Cars3ActivityStuntMater) passes frame dt to Lua via
+     * four "%.02f" format strings in .rodata. Above 200 FPS (dt < 0.005s),
+     * "%.02f" rounds dt to "0.00", zeroing Ramp Points, Landing Points, cursor
+     * movement, and wind forces. Replace "%.02f)" (6 bytes) in-place with
+     * "%.6f)\0" (6 bytes) so microsecond dt survives at any frame rate. */
+    static const char* const kTargets[] = {
+        "CurrentEnvironment.%s:UpdateCursorPosition(%.02f)",
+        "CurrentEnvironment.%s:UpdateLandingPoints(%.02f)",
+        "CurrentEnvironment.%s:UpdateWindForces(%.02f)",
+        "CurrentEnvironment.%s:UpdateDrivingPoints(%.02f)",
+    };
+    constexpr uint32_t kScanStart = 0x00650000u;
+    constexpr uint32_t kScanEnd   = 0x006B0000u;
+    uint8_t* region = vm_base + kScanStart;
+    const size_t region_len = kScanEnd - kScanStart;
+    int patched = 0;
+
+    for (const char* needle : kTargets) {
+        const size_t nlen = strlen(needle);
+        for (size_t off = 0; off + nlen <= region_len; ++off) {
+            if (region[off] == (uint8_t)needle[0] && memcmp(region + off, needle, nlen) == 0) {
+                /* Overwrite the trailing "%.02f)" (6 bytes) with "%.6f)\0". */
+                memcpy(region + off + nlen - 6, "%.6f)", 6);
+                ++patched;
+                break;
+            }
+        }
+    }
+    fprintf(stderr, "[ramaport] patched %d/4 StuntMater Lua dt format strings (%%.02f -> %%.6f)\n",
+            patched);
+}
+
 extern "C" void ramaport_post_hle_init(void)
 {
     ps3_hle_register_ctx(0x72A577CEu, "cellGcmGetFlipStatus", hle_ramaport_get_flip_status);
+    patch_stunt_mater_lua_dt_formats();
 }
 
 /* ---------------------------------------------------------------------------

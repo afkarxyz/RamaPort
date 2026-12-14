@@ -3726,16 +3726,21 @@ static __attribute__((noinline)) void spu_ib_resolve_full(spu_context* ctx)
             if (w == 0x4D534144u) {
                 typedef struct {
                     void*    dec;
+                    uint32_t stream_id;
                     uint32_t codec;
                     int      channels;
                     int      block_align;
                     int      joint_stereo;
                     int      has_next;
+                    int      has_next2;
+                    uint64_t next_sig;
+                    uint64_t next2_sig;
                     int16_t  last_sample[2];
                     float    pcm_cur[2][1024];
                     float    pcm_next[2][1024];
+                    float    pcm_next2[2][1024];
                 } MsAtracSlot;
-                static MsAtracSlot s_ms_slots[128];
+                static MsAtracSlot s_ms_slots[512];
 #ifdef _WIN32
                 static SRWLOCK s_ms_lock = SRWLOCK_INIT;
                 AcquireSRWLockExclusive(&s_ms_lock);
@@ -3771,8 +3776,9 @@ static __attribute__((noinline)) void spu_ib_resolve_full(spu_context* ctx)
                                                : (152 * channels);
 
                 const uint8_t* sp_idx = &ctx->ls[0x3CBC0];
-                uint32_t stream_idx = (((uint32_t)sp_idx[0] << 24) | ((uint32_t)sp_idx[1] << 16) |
-                                       ((uint32_t)sp_idx[2] << 8) | sp_idx[3]) & 127u;
+                uint32_t raw_stream_id = ((uint32_t)sp_idx[0] << 24) | ((uint32_t)sp_idx[1] << 16) |
+                                         ((uint32_t)sp_idx[2] << 8)  | sp_idx[3];
+                uint32_t stream_idx = raw_stream_id & 511u;
 
                 /* state_lsa+0x8D0 (pos) is part of the per-stream state DMA'd to/from main RAM:
                  * MultiStream sets pos = 1024 on stream start/loop, while continuing ticks keep 0 <= pos < 1024. */
@@ -3788,38 +3794,54 @@ static __attribute__((noinline)) void spu_ib_resolve_full(spu_context* ctx)
                         const uint8_t* fr = &ctx->ls[in_lsa];
                         if ((fr[block_align / 2] & 0xFCu) == 0xA0u) js_want = 0;
                         else if ((fr[block_align - 1] & 0xC0u) == 0xC0u) js_want = 1;
-                    } else if (s_ms_slots[stream_idx].dec) {
+                    } else if (s_ms_slots[stream_idx].dec && s_ms_slots[stream_idx].stream_id == raw_stream_id) {
                         js_want = s_ms_slots[stream_idx].joint_stereo;
                     }
                 }
 
                 MsAtracSlot* sl = &s_ms_slots[stream_idx];
-                int need_reopen = (!sl->dec || sl->channels != channels ||
+                int need_reopen = (!sl->dec || sl->stream_id != raw_stream_id ||
+                                   sl->channels != channels ||
                                    sl->block_align != block_align || sl->codec != codec ||
                                    (pos >= 1024 && sl->joint_stereo != js_want));
                 if (need_reopen) {
                     if (sl->dec) { at3_close(sl->dec); sl->dec = NULL; }
                     sl->dec = at3_open(channels, block_align, js_want);
+                    sl->stream_id = raw_stream_id;
                     sl->codec = codec;
                     sl->channels = channels;
                     sl->block_align = block_align;
                     sl->joint_stereo = js_want;
                     sl->has_next = 0;
+                    sl->has_next2 = 0;
+                    sl->next_sig = 0;
+                    sl->next2_sig = 0;
                     sl->last_sample[0] = 0;
                     sl->last_sample[1] = 0;
                     memset(sl->pcm_cur, 0, sizeof(sl->pcm_cur));
                     memset(sl->pcm_next, 0, sizeof(sl->pcm_next));
+                    memset(sl->pcm_next2, 0, sizeof(sl->pcm_next2));
                     pos = 1024;
                 } else if (pos >= 1024) {
                     /* New voice or loop on this stream slot with identical format: flush IMDCT/QMF overlap. */
                     at3_flush(sl->dec);
                     sl->has_next = 0;
+                    sl->has_next2 = 0;
+                    sl->next_sig = 0;
+                    sl->next2_sig = 0;
                     sl->last_sample[0] = 0;
                     sl->last_sample[1] = 0;
                 }
 
-                float pcm_next2[2][1024];
-                int has_next2 = 0;
+                #define MS_FRAME_SIG(LSA_OFF, OUT_SIG) do { \
+                    uint32_t _fo = (LSA_OFF) & SPU_LS_MASK; \
+                    uint64_t _h = 14695981039346656037ULL; \
+                    if (_fo + (uint32_t)block_align <= SPU_LS_SIZE) { \
+                        const uint8_t* _fr = &ctx->ls[_fo]; \
+                        for (int _k = 0; _k < block_align; _k++) { _h ^= _fr[_k]; _h *= 1099511628211ULL; } \
+                    } \
+                    (OUT_SIG) = _h; \
+                } while (0)
 
                 #define MS_DECODE_FRAME(LSA_OFF, DST_PCM) do { \
                     uint32_t _fo = (LSA_OFF) & SPU_LS_MASK; \
@@ -3847,27 +3869,44 @@ static __attribute__((noinline)) void spu_ib_resolve_full(spu_context* ctx)
                         MS_DECODE_FRAME(in_lsa, sl->pcm_cur);
                         if (need > 1024) {
                             MS_DECODE_FRAME(in_lsa + (uint32_t)block_align, sl->pcm_next);
+                            MS_FRAME_SIG(in_lsa + (uint32_t)block_align, sl->next_sig);
                             sl->has_next = 1;
                         } else {
                             sl->has_next = 0;
+                            sl->next_sig = 0;
                         }
+                        sl->has_next2 = 0;
+                        sl->next2_sig = 0;
                         pos = 0;
                     }
                 } else {
                     /* Continuing tick (0 <= pos < 1024): EF60 DMA'd n_dma = ceil(max(pos+need-1024,0)/1024)
                      * frames starting at Frame (F+1) into in_lsa (0 frames when pos+need <= 1024!). */
                     int32_t n_dma = (pos + need > 1024) ? ((pos + need - 1024 + 1023) >> 10) : 0;
-                    if (n_dma >= 1 && !sl->has_next) {
-                        MS_DECODE_FRAME(in_lsa, sl->pcm_next);
-                        sl->has_next = 1;
+                    if (n_dma >= 1) {
+                        uint64_t sig1 = 0;
+                        MS_FRAME_SIG(in_lsa, sig1);
+                        if (!sl->has_next || sl->next_sig != sig1) {
+                            MS_DECODE_FRAME(in_lsa, sl->pcm_next);
+                            sl->next_sig = sig1;
+                            sl->has_next = 1;
+                            sl->has_next2 = 0;
+                            sl->next2_sig = 0;
+                        }
                     }
                     if (n_dma >= 2) {
-                        MS_DECODE_FRAME(in_lsa + (uint32_t)block_align, pcm_next2);
-                        has_next2 = 1;
+                        uint64_t sig2 = 0;
+                        MS_FRAME_SIG(in_lsa + (uint32_t)block_align, sig2);
+                        if (!sl->has_next2 || sl->next2_sig != sig2) {
+                            MS_DECODE_FRAME(in_lsa + (uint32_t)block_align, sl->pcm_next2);
+                            sl->next2_sig = sig2;
+                            sl->has_next2 = 1;
+                        }
                     }
                 }
 
                 #undef MS_DECODE_FRAME
+                #undef MS_FRAME_SIG
 
                 int total_out = need + 24;
                 for (int c = 0; c < channels; c++) {
@@ -3884,11 +3923,12 @@ static __attribute__((noinline)) void spu_ib_resolve_full(spu_context* ctx)
                         } else if (idx < 2048 && sl->has_next) {
                             sample_f = sl->pcm_next[c][idx - 1024];
                             have_val = 1;
-                        } else if (idx < 3072 && has_next2) {
-                            sample_f = pcm_next2[c][idx - 2048];
+                        } else if (idx < 3072 && sl->has_next2) {
+                            sample_f = sl->pcm_next2[c][idx - 2048];
                             have_val = 1;
                         }
                         if (have_val) {
+                            if (!isfinite(sample_f)) sample_f = 0.0f;
                             int32_t vi = (int32_t)lrintf(sample_f * 32767.0f);
                             if (vi >  32767) vi =  32767;
                             if (vi < -32768) vi = -32768;
@@ -3912,11 +3952,15 @@ static __attribute__((noinline)) void spu_ib_resolve_full(spu_context* ctx)
                         } else {
                             memset(sl->pcm_cur, 0, sizeof(sl->pcm_cur));
                         }
-                        if (has_next2) {
-                            memcpy(sl->pcm_next, pcm_next2, sizeof(sl->pcm_next));
+                        if (sl->has_next2) {
+                            memcpy(sl->pcm_next, sl->pcm_next2, sizeof(sl->pcm_next));
                             sl->has_next = 1;
+                            sl->next_sig = sl->next2_sig;
+                            sl->has_next2 = 0;
+                            sl->next2_sig = 0;
                         } else {
                             sl->has_next = 0;
+                            sl->next_sig = 0;
                         }
                         pos -= 1024;
                     }

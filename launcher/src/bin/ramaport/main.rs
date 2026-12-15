@@ -69,6 +69,11 @@ const SIZES: &[(&str, &str)] = &[
     ("5120x1440", "5120 × 1440 (32:9)"),
 ];
 
+const UW_HUD_MODES: &[(&str, &str)] = &[
+    ("edges", "Edges (Default)"),
+    ("centered", "Centered (16:9)"),
+];
+
 const FOV_SCALES: &[(&str, &str)] = &[
     ("0.80", "80%"),
     ("0.90", "90%"),
@@ -145,6 +150,7 @@ struct Settings {
     perf_hud: bool,
     skip_intro: bool,
     fov: String,
+    uw_hud: String,
     vibration: u32,
     volume: u32,
     gpu_id: String,
@@ -177,6 +183,7 @@ impl Default for Settings {
             perf_hud: true,
             skip_intro: true,
             fov: "1.00".to_owned(),
+            uw_hud: "edges".to_owned(),
             vibration: 100,
             volume: 100,
             gpu_id: "auto".to_owned(),
@@ -218,6 +225,13 @@ impl Settings {
                         "perf_hud" => s.perf_hud = as_bool(v),
                         "skip_intro" => s.skip_intro = as_bool(v),
                         "fov" => s.fov = v.to_owned(),
+                        "uw_hud" => {
+                            if v.eq_ignore_ascii_case("centered") || v == "0" {
+                                s.uw_hud = "centered".to_owned();
+                            } else {
+                                s.uw_hud = "edges".to_owned();
+                            }
+                        }
                         "vibration" => {
                             if let Ok(n) = v.parse::<u32>() {
                                 s.vibration = n.min(100);
@@ -289,7 +303,7 @@ impl Settings {
             .join(",");
         let key_map_str = self.key_map.join(",");
         let body = format!(
-            "game_dir={}\nsize={}\nmode={}\nrate={}\nvsync={}\nrender_scale={}\naniso={}\nshadows={}\nhigh_lod={}\ndepth_blur={}\nmipmaps={}\nperf_hud={}\nskip_intro={}\nfov={}\nvibration={}\nvolume={}\ngpu_id={}\nmonitor={}\nlanguage={}\nkbm_input={}\nmerge_port0={}\nslideshow_secs={}\nsave_slot={}\npad_map={}\nkey_steer_left={}\nkey_steer_right={}\nkey_map={}\n",
+            "game_dir={}\nsize={}\nmode={}\nrate={}\nvsync={}\nrender_scale={}\naniso={}\nshadows={}\nhigh_lod={}\ndepth_blur={}\nmipmaps={}\nperf_hud={}\nskip_intro={}\nfov={}\nuw_hud={}\nvibration={}\nvolume={}\ngpu_id={}\nmonitor={}\nlanguage={}\nkbm_input={}\nmerge_port0={}\nslideshow_secs={}\nsave_slot={}\npad_map={}\nkey_steer_left={}\nkey_steer_right={}\nkey_map={}\n",
             self.game_dir,
             self.size,
             self.mode,
@@ -304,6 +318,7 @@ impl Settings {
             b(self.perf_hud),
             b(self.skip_intro),
             self.fov,
+            self.uw_hud,
             self.vibration,
             self.volume,
             self.gpu_id,
@@ -1095,6 +1110,7 @@ impl App {
             .env("RAMAPORT_VSYNC", if self.settings.vsync { "1" } else { "0" })
             .env("RAMAPORT_HUD", if self.settings.perf_hud { "1" } else { "0" })
             .env("RAMAPORT_FOV", &self.settings.fov)
+            .env("RAMAPORT_UW_HUD", &self.settings.uw_hud)
             .env("RAMAPORT_VIBRATION", self.settings.vibration.to_string())
             .env("RAMAPORT_VOLUME", self.settings.volume.to_string())
             .env("TEX_ANISO", &self.settings.aniso)

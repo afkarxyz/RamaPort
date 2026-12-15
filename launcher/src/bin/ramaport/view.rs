@@ -11,6 +11,7 @@ use crate::kit::{self as ui, Placement};
 use crate::icons;
 use crate::{
     ANISO_MODES, App, FOV_SCALES, KEY_CHOICES, LANGUAGES, MODES, Page, RATES, RENDER_SCALES,
+    UW_HUD_MODES,
     SIZES, SLIDESHOW_INTERVALS, SaveSlot, Settings, SettingsTab, ToastNotice,
 };
 
@@ -756,6 +757,22 @@ fn settings(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
                     }
                 },
             );
+            let uw_hud = selection(
+                "uw-hud",
+                "Ultrawide HUD",
+                label_of(UW_HUD_MODES, &cfg.uw_hud, "Edges (Default)"),
+                labels(UW_HUD_MODES),
+                172.0,
+                Placement::BottomEnd,
+                app,
+                kit,
+                overlays,
+                |s, v| {
+                    if let Some(k) = key_of(UW_HUD_MODES, v) {
+                        s.uw_hud = k;
+                    }
+                },
+            );
             let language = selection("language", "Language", &cfg.language, owned(LANGUAGES), 172.0, Placement::BottomEnd, app, kit, overlays, |s, v| {
                 s.language = v.to_owned()
             });
@@ -815,6 +832,7 @@ fn settings(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
                 .gap(6.0)
                 .child(section_header(kit, "Camera & HUD"))
                 .child(setting_row(kit, "Camera FOV", fov))
+                .child(setting_row(kit, "Ultrawide HUD", uw_hud))
                 .child(setting_row(
                     kit,
                     "Skip Intro Logos",

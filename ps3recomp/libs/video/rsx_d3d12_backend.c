@@ -201,7 +201,7 @@ typedef struct {
     int samp_tbl;       /* sampler-table index (SAMP_GUEST), 0 = default linear/wrap */
     int vs_idx;         /* VPVSEntry slot for this draw's vertex program (-1 = primary) */
     int blend;          /* guest blend enable at draw time */
-    int center_hud;     /* use the centered 16:9 viewport for title UI sprites */
+    int center_hud;     /* 0=full, 1=centered 16:9, 2=left-edge 16:9, 3=right-edge 16:9 */
     u32 blend_key;      /* packed guest blend state (factors+equation), PSO key */
     /* Render-to-texture: which colour surface this op targets. 0 = a display
      * buffer (the swap-chain backbuffer); else the resolved vm offset of an
@@ -7339,33 +7339,69 @@ static int fpr_fast_on(void)
     return v && !(g_abx & 0x100000);
 }
 /* The BLUS30319 sprite VP draws the HUD in a 16:9 canvas. The same
- * program also paints a full-screen dimmer with an 8x8 solid texture. */
+ * program also paints a full-screen dimmer with an 8x8 solid texture.
+ * Returns: 0 = full ultrawide viewport (3D / screen fades),
+ *          1 = centered 16:9 viewport (menus, dialogs, countdown),
+ *          2 = left-edge 16:9 viewport (corner HUD on left),
+ *          3 = right-edge 16:9 viewport (corner HUD on right). */
 static int ramaport_center_hud(const D3D12DrawRecord* dr, const rsx_state* st)
 {
+    static int s_uw_hud_edges = -1;
     if (s_aspect_scale >= 1.0f || dr->rt_off || !dr->blend ||
         dr->vs_idx < 0 || dr->vs_idx >= s_d3d.vp_vs_n ||
         s_d3d.vp_vs[dr->vs_idx].hash != 0xA980BE2Bu)
         return 0;
-    if (dr->tex[0].w != 8 || dr->tex[0].h != 8 || dr->vertex_count != 6 ||
-        dr->vb_chunk >= VP_MAX_CHUNKS)
+
+    if (s_uw_hud_edges < 0) {
+        const char* env = getenv("RAMAPORT_UW_HUD");
+        s_uw_hud_edges = (!env || (env[0] != '0' && env[0] != 'c' && env[0] != 'C')) ? 1 : 0;
+        fprintf(stderr, "[ramaport] ultrawide HUD layout: %s (RAMAPORT_UW_HUD)\n",
+                s_uw_hud_edges ? "Edges" : "Centered");
+    }
+
+    const int is_dimmer_cand = (dr->tex[0].w == 8 && dr->tex[0].h == 8 && dr->vertex_count == 6);
+    if (!s_uw_hud_edges && !is_dimmer_cand)
         return 1;
 
-    /* A solid quad spanning both edges is a screen fade or backdrop. Test
-     * the X transform used by this VP; small HUD panels share its texture. */
-    const u8* vb = s_vpc_map[s_d3d.vp_parity][dr->vb_chunk];
-    if (!vb || dr->vb_stride < 16 || dr->vb_stride > 256 ||
-        (u64)dr->vb_byte_offset + 6u * dr->vb_stride > (u64)s_vp_max_verts * 256u)
+    if (dr->vb_chunk >= VP_MAX_CHUNKS || dr->vertex_count == 0)
         return 1;
+    const u8* vb = s_vpc_map[s_d3d.vp_parity][dr->vb_chunk];
+    const unsigned vc = dr->vertex_count > 256u ? 256u : dr->vertex_count;
+    if (!vb || dr->vb_stride < 16 || dr->vb_stride > 256 ||
+        (u64)dr->vb_byte_offset + (u64)vc * dr->vb_stride > (u64)s_vp_max_verts * 256u)
+        return 1;
+
     const float (*c)[4] = st->vertex_constants;
-    const float edge = 0.99f * (c[467][1] + c[35][3]) * c[34][3];
-    const float offset = c[467][0] * c[27][2] + c[27][3] + c[35][0];
-    int left = 0, right = 0;
-    for (unsigned i = 0; i < 6 && edge > 0.0f; ++i) {
+    const float w = (c[467][1] + c[35][3]) * c[34][3];
+    if (!(w > 0.0f))
+        return 1;
+    const float inv_w = 1.0f / w;
+    const float x_off = c[467][0] * c[27][2] + c[27][3] + c[35][0];
+    const float y_off = c[467][0] * c[28][2] + c[28][3] + c[35][1];
+    float min_x = 1e9f, max_x = -1e9f;
+    float min_y = 1e9f, max_y = -1e9f;
+    for (unsigned i = 0; i < vc; ++i) {
         const float* pos = (const float*)(vb + dr->vb_byte_offset + i * dr->vb_stride);
-        float x = (pos[0] * c[27][0] + pos[1] * c[27][1] + offset) * c[34][0];
-        left |= x <= -edge;
-        right |= x >= edge;
-        if (left && right) return 0;
+        float nx = (pos[0] * c[27][0] + pos[1] * c[27][1] + x_off) * c[34][0] * inv_w;
+        float ny = (pos[0] * c[28][0] + pos[1] * c[28][1] + y_off) * c[34][1] * inv_w;
+        if (nx < min_x) min_x = nx;
+        if (nx > max_x) max_x = nx;
+        if (ny < min_y) min_y = ny;
+        if (ny > max_y) max_y = ny;
+    }
+
+    /* A solid quad spanning both edges is a screen fade or backdrop. */
+    if (is_dimmer_cand && min_x <= -0.99f && max_x >= 0.99f)
+        return 0;
+
+    if (!s_uw_hud_edges)
+        return 1;
+
+    /* Anchor outer-corner HUD elements to the left/right ultrawide edges
+     * while keeping centered menus, results dialogs, and countdowns intact. */
+    if (min_y >= 0.35f || max_y <= -0.35f) {
+        if (max_x <= -0.42f) return 2;
+        if (min_x >=  0.42f) return 3;
     }
     return 1;
 }
@@ -7375,7 +7411,7 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
     const rsx_state* st = s_d3d.current_rsx_state;
     if (dr) {
         dr->fp_meta_valid = 0;
-        dr->center_hud = st && ramaport_center_hud(dr, st);
+        dr->center_hud = st ? ramaport_center_hud(dr, st) : 0;
     }
     if (!s_d3d.vp_cb_mapped || !st || slot >= s_max_draws) return;
     /* v221C: s_vs_attr (only read by the frame capture) is re-written only when the attribute layout changed since the
@@ -10825,7 +10861,9 @@ static void render_frame_exec(void)
                     } }
                     if (dr->center_hud) {
                         float width = dvp.Width * s_aspect_scale;
-                        dvp.TopLeftX += (dvp.Width - width) * 0.5f;
+                        float pad = dvp.Width - width;
+                        if (dr->center_hud == 1)      dvp.TopLeftX += pad * 0.5f;
+                        else if (dr->center_hud == 3) dvp.TopLeftX += pad;
                         dvp.Width = width;
                     }
                     D3D12_RECT dsc = {(LONG)dvp.TopLeftX, (LONG)dvp.TopLeftY,

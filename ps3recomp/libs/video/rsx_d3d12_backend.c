@@ -201,7 +201,7 @@ typedef struct {
     int samp_tbl;       /* sampler-table index (SAMP_GUEST), 0 = default linear/wrap */
     int vs_idx;         /* VPVSEntry slot for this draw's vertex program (-1 = primary) */
     int blend;          /* guest blend enable at draw time */
-    int center_hud;     /* 0=full, 1=centered 16:9, 2=left-edge 16:9, 3=right-edge 16:9 */
+    int center_hud;     /* 0=full, 1=centered 16:9, 2=left-edge, 3=right-edge, 4=wide centered dialog */
     u32 blend_key;      /* packed guest blend state (factors+equation), PSO key */
     /* Render-to-texture: which colour surface this op targets. 0 = a display
      * buffer (the swap-chain backbuffer); else the resolved vm offset of an
@@ -7397,12 +7397,17 @@ static int ramaport_center_hud(const D3D12DrawRecord* dr, const rsx_state* st)
     if (!s_uw_hud_edges)
         return 1;
 
-    /* Anchor outer-corner HUD elements to the left/right ultrawide edges
-     * while keeping centered menus, results dialogs, and countdowns intact. */
-    if (min_y >= 0.35f || max_y <= -0.35f) {
-        if (max_x <= -0.42f) return 2;
-        if (min_x >=  0.42f) return 3;
-    }
+    /* A wide centered single-quad panel (dialog backdrop, pause frame, bottom
+     * prompt bar) marks this frame as a menu/dialog screen so its corner
+     * brackets stay locked to it. Multi-glyph subtitles (vc > 6) stay centered
+     * without pulling corner HUD elements back inward. */
+    if (dr->vertex_count == 6 && min_x < -0.45f && max_x > 0.45f)
+        return 4;
+
+    /* Anchor left/right HUD clusters to the ultrawide edges while keeping
+     * center-screen prompts, subtitles, and countdowns centered. */
+    if (max_x <= -0.25f) return 2;
+    if (min_x >=  0.25f) return 3;
     return 1;
 }
 
@@ -10614,6 +10619,12 @@ static void render_frame_exec(void)
             const u32 dlss_last_scene = rsx_dlss_exec_last_scene_draw();   /* DLAA: copy the scene depth after this draw */
             const u32 dlss_composite = rsx_dlss_exec_composite_draw();     /* ... and the HUD-less image after this one */
 #endif
+            int uw_hud_dialog_frame = 0;
+            if (s_aspect_scale < 1.0f) {
+                for (u32 d = 0; d < s_rf_count && d < MAX_DRAWS; d++) {
+                    if (s_rf_draws[d].center_hud == 4) { uw_hud_dialog_frame = 1; break; }
+                }
+            }
             for (u32 d = 0; d < s_rf_count && d < MAX_DRAWS; d++) {
                 const D3D12DrawRecord* dr = &s_rf_draws[d];
                 if (!dr->is_vp) continue;
@@ -10862,8 +10873,9 @@ static void render_frame_exec(void)
                     if (dr->center_hud) {
                         float width = dvp.Width * s_aspect_scale;
                         float pad = dvp.Width - width;
-                        if (dr->center_hud == 1)      dvp.TopLeftX += pad * 0.5f;
-                        else if (dr->center_hud == 3) dvp.TopLeftX += pad;
+                        int mode = uw_hud_dialog_frame ? 1 : dr->center_hud;
+                        if (mode == 1 || mode == 4) dvp.TopLeftX += pad * 0.5f;
+                        else if (mode == 3)         dvp.TopLeftX += pad;
                         dvp.Width = width;
                     }
                     D3D12_RECT dsc = {(LONG)dvp.TopLeftX, (LONG)dvp.TopLeftY,

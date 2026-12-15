@@ -1,0 +1,231 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Cars: Race-O-Rama (RamaPort)",
+  "repo": "afkarxyz/RamaPort",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your copy of Cars: Race-O-Rama for PS3 (BLUS30319 USA or BLES00620 Europe): a decrypted .iso disc image, or an extracted game folder.",
+      "formats": [
+        { "type": "file", "extensions": ["iso"] },
+        { "type": "folder" }
+      ],
+      "check": {
+        "ids": ["BLUS30319", "BLES00620"]
+      }
+    }
+  ],
+  "prepare": {
+    "program": ["RamaPort.exe"],
+    "args": [
+      "--prepare-only",
+      "--game", "{input:game}",
+      "--data-dir", "{data}"
+    ],
+    "label": "Preparing Cars: Race-O-Rama executables"
+  },
+  "start": {
+    "program": ["RamaPort.exe"],
+    "args": [
+      "--play",
+      "--game", "{input:game}",
+      "--data-dir", "{data}"
+    ]
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [{ "path": "{data}/settings.ini" }],
+      "game_path": "game_dir",
+      "new": {
+        "size": "1920x1080",
+        "mode": "Borderless",
+        "rate": "60 FPS",
+        "vsync": "1",
+        "render_scale": "auto",
+        "aniso": "16",
+        "shadows": "1",
+        "high_lod": "1",
+        "depth_blur": "1",
+        "mipmaps": "1",
+        "perf_hud": "1",
+        "skip_intro": "1",
+        "fov": "1.00",
+        "uw_hud": "edges",
+        "vibration": "100",
+        "volume": "100",
+        "language": "English"
+      }
+    }
+  ],
+  "saves": [
+    "{data}/savedata",
+    "{data}/save-slots",
+    "{data}/trophies",
+    "{data}/settings.ini"
+  ],
+  "folders": {
+    "saves": [{ "path": "{data}/savedata" }],
+    "logs": [{ "path": "{data}" }]
+  },
+  "system": {
+    "windows": {
+      "version": "10",
+      "graphics": {
+        "d3d12": "12"
+      }
+    }
+  },
+  "settings": [
+    {
+      "id": "mode",
+      "label": "Window",
+      "help": "Borderless fills the screen and switches apps quickly. Fullscreen gives the game exclusive control.",
+      "choices": [
+        { "label": "Borderless", "set": { "mode": "Borderless" } },
+        { "label": "Fullscreen", "set": { "mode": "Fullscreen" } },
+        { "label": "Windowed", "set": { "mode": "Windowed" } }
+      ],
+      "defaults": { "mode": "Borderless" }
+    },
+    {
+      "id": "size",
+      "label": "Resolution",
+      "help": "Display resolution. 21:9 ultrawide resolutions automatically expand horizontal FOV.",
+      "choices": [
+        { "label": "1280 x 720", "set": { "size": "1280x720" } },
+        { "label": "1920 x 1080", "set": { "size": "1920x1080" } },
+        { "label": "2560 x 1440", "set": { "size": "2560x1440" } },
+        { "label": "3840 x 2160 (4K)", "set": { "size": "3840x2160" } },
+        { "label": "2560 x 1080 (21:9)", "set": { "size": "2560x1080" } },
+        { "label": "3440 x 1440 (21:9)", "set": { "size": "3440x1440" } }
+      ],
+      "defaults": { "size": "1920x1080" }
+    },
+    {
+      "id": "rate",
+      "label": "Frame rate",
+      "help": "Target frame rate cap. 60 FPS is recommended; Unlimited removes the frame cap.",
+      "choices": [
+        { "label": "30 FPS", "set": { "rate": "30 FPS" } },
+        { "label": "60 FPS", "set": { "rate": "60 FPS" } },
+        { "label": "120 FPS", "set": { "rate": "120 FPS" } },
+        { "label": "Unlimited", "set": { "rate": "Unlimited" } }
+      ],
+      "defaults": { "rate": "60 FPS" }
+    },
+    {
+      "id": "vsync",
+      "label": "VSync",
+      "help": "Syncs presentation to your display refresh rate to prevent tearing.",
+      "choices": [
+        { "label": "On", "set": { "vsync": "1" } },
+        { "label": "Off", "set": { "vsync": "0" } }
+      ],
+      "defaults": { "vsync": "1" }
+    },
+    {
+      "id": "render_scale",
+      "label": "Internal resolution scale",
+      "help": "Internal RSX rendering scale relative to 720p. Automatic matches your display resolution.",
+      "choices": [
+        { "label": "Automatic", "set": { "render_scale": "auto" } },
+        { "label": "1x (720p)", "set": { "render_scale": "1.0" } },
+        { "label": "1.5x (1080p)", "set": { "render_scale": "1.5" } },
+        { "label": "2x (1440p)", "set": { "render_scale": "2.0" } },
+        { "label": "3x (4K)", "set": { "render_scale": "3.0" } }
+      ],
+      "defaults": { "render_scale": "auto" }
+    },
+    {
+      "id": "aniso",
+      "label": "Texture filtering",
+      "help": "Keeps track surfaces and signs sharp at shallow angles.",
+      "choices": [
+        { "label": "Off (1x)", "set": { "aniso": "1" } },
+        { "label": "4x", "set": { "aniso": "4" } },
+        { "label": "8x", "set": { "aniso": "8" } },
+        { "label": "16x", "set": { "aniso": "16" } }
+      ],
+      "defaults": { "aniso": "16" }
+    },
+    {
+      "id": "shadows",
+      "label": "Shadows",
+      "help": "Dynamic car and world shadows.",
+      "choices": [
+        { "label": "On", "set": { "shadows": "1" } },
+        { "label": "Off", "set": { "shadows": "0" } }
+      ],
+      "defaults": { "shadows": "1" }
+    },
+    {
+      "id": "high_lod",
+      "label": "High LOD",
+      "help": "Draws higher-detail models at longer distances.",
+      "choices": [
+        { "label": "On", "set": { "high_lod": "1" } },
+        { "label": "Off", "set": { "high_lod": "0" } }
+      ],
+      "defaults": { "high_lod": "1" }
+    },
+    {
+      "id": "fov",
+      "label": "Camera FOV",
+      "help": "Scales the camera field of view.",
+      "choices": [
+        { "label": "85%", "set": { "fov": "0.85" } },
+        { "label": "100% (Default)", "set": { "fov": "1.00" } },
+        { "label": "115%", "set": { "fov": "1.15" } },
+        { "label": "130%", "set": { "fov": "1.30" } }
+      ],
+      "defaults": { "fov": "1.00" }
+    },
+    {
+      "id": "uw_hud",
+      "label": "Ultrawide HUD",
+      "help": "Positions gameplay HUD elements at the left and right edges on ultrawide screens, or keeps them in the center 16:9 area.",
+      "choices": [
+        { "label": "Edges (Default)", "set": { "uw_hud": "edges" } },
+        { "label": "Centered (16:9)", "set": { "uw_hud": "centered" } }
+      ],
+      "defaults": { "uw_hud": "edges" }
+    },
+    {
+      "id": "skip_intro",
+      "label": "Skip intro logos",
+      "help": "Skips publisher and studio splash screens on startup.",
+      "choices": [
+        { "label": "On", "set": { "skip_intro": "1" } },
+        { "label": "Off", "set": { "skip_intro": "0" } }
+      ],
+      "defaults": { "skip_intro": "1" }
+    },
+    {
+      "id": "perf_hud",
+      "label": "Show FPS (F1)",
+      "help": "Displays the frame rate counter overlay in-game.",
+      "choices": [
+        { "label": "On", "set": { "perf_hud": "1" } },
+        { "label": "Off", "set": { "perf_hud": "0" } }
+      ],
+      "defaults": { "perf_hud": "1" }
+    },
+    {
+      "id": "language",
+      "label": "Language",
+      "help": "In-game text and voice language.",
+      "choices": [
+        { "label": "English", "set": { "language": "English" } },
+        { "label": "French", "set": { "language": "French" } }
+      ],
+      "defaults": { "language": "English" }
+    }
+  ],
+  "actions": [
+    { "id": "saves", "label": "Open Saves Folder", "help": "Your Cars: Race-O-Rama save data and slots.", "open": "saves" },
+    { "id": "logs", "label": "Open Logs Folder", "help": "Contains game.log for troubleshooting.", "open": "logs" }
+  ]
+}

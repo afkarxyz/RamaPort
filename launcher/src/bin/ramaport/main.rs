@@ -485,7 +485,9 @@ impl App {
             self.load_trophies();
         }
         if std::env::var_os("RAMAPORT_SMOKE_PAGE").is_none() {
+        if !managed_by_recomplauncher() {
             self.check_for_updates(false);
+        }
             let handle = self.handle.clone();
             thread::spawn(move || {
                 let gpus = enumerate_gpus();
@@ -497,6 +499,16 @@ impl App {
     }
 
     fn check_for_updates(&mut self, manual: bool) {
+        if managed_by_recomplauncher() {
+            if manual {
+                self.push_toast(
+                    "Managed by RecompLauncher",
+                    Some("RecompLauncher keeps RamaPort up to date.".to_owned()),
+                    false,
+                );
+            }
+            return;
+        }
         if self.checking_update || self.installing_update {
             return;
         }
@@ -542,6 +554,14 @@ impl App {
     }
 
     fn install_update(&mut self, asset_url: String, fallback_url: String) {
+        if managed_by_recomplauncher() {
+            self.push_toast(
+                "Managed by RecompLauncher",
+                Some("RecompLauncher keeps RamaPort up to date.".to_owned()),
+                false,
+            );
+            return;
+        }
         if self.installing_update || self.playing {
             return;
         }
@@ -1056,136 +1076,7 @@ impl App {
     }
 
     fn spawn_game(&mut self, game_exe: PathBuf, files: LaunchFiles) {
-        let (w, h) = self
-            .settings
-            .size
-            .split_once('x')
-            .unwrap_or(("1920", "1080"));
-        let fps = self
-            .settings
-            .rate
-            .split_whitespace()
-            .next()
-            .unwrap_or("60");
-        let mut cmd = Command::new(&game_exe);
-        let log_path = profile_dir().join("game.log");
-        let _ = fs::create_dir_all(profile_dir());
-        if let Ok(log_file) = fs::File::create(&log_path)
-            && let Ok(err_file) = log_file.try_clone()
-        {
-            cmd.stdout(std::process::Stdio::from(log_file))
-                .stderr(std::process::Stdio::from(err_file));
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-            // Keep the write end of the pipe in the launcher. Windows closes
-            // it on launcher exit, including exits that bypass Rust destructors.
-            cmd.creation_flags(CREATE_NO_WINDOW)
-                .stdin(std::process::Stdio::piped())
-                .env("RAMAPORT_LAUNCHER_PIPE", "1");
-        }
-        cmd.arg(&files.eboot)
-            .env("PS3_CARS3_PRX", &files.prx)
-            .env("PS3_VFS_ROOT", &files.root)
-            .env_remove("PS3_ISO_PATH")
-            .env("PS3_VERBOSE", "0")
-            .env("PS3_TITLE", "Cars: Race-O-Rama")
-            .env("PS3_CLEAN_TITLE", "1")
-            .env("GCM_DEFAULT_CTX_REPOINT", "1")
-            .env("GCM_FIFO_FRAGMENTS", "1")
-            .env("VP_NOFIXPROJ", "1")
-            .env("SPURS_APPEND_CHAIN", "1")
-            .env("LOD_SKY_ONLY", "0")
-            .env("LOD_DIST_SCALE", if self.settings.high_lod { "2.0" } else { "1" })
-            .env("DEPTH_BLUR", if self.settings.depth_blur { "1" } else { "0" })
-            .env("RAMAPORT_SKIP_INTRO", if self.settings.skip_intro { "1" } else { "0" })
-            .env("CULL_VP_SCALE", "0")
-            .env("GCM_REF_GAP_US", "10")
-            .env("RAMAPORT_WIDTH", w)
-            .env("RAMAPORT_HEIGHT", h)
-            .env("RAMAPORT_MODE", &self.settings.mode)
-            .env("RAMAPORT_FPS", fps)
-            .env("RAMAPORT_VSYNC", if self.settings.vsync { "1" } else { "0" })
-            .env("RAMAPORT_HUD", if self.settings.perf_hud { "1" } else { "0" })
-            .env("RAMAPORT_FOV", &self.settings.fov)
-            .env("RAMAPORT_UW_HUD", &self.settings.uw_hud)
-            .env("RAMAPORT_VIBRATION", self.settings.vibration.to_string())
-            .env("RAMAPORT_VOLUME", self.settings.volume.to_string())
-            .env("TEX_ANISO", &self.settings.aniso)
-            .env("SHADOWS", if self.settings.shadows { "1" } else { "0" })
-            .env("TEX_MIPS", if self.settings.mipmaps { "1" } else { "0" })
-            .env("PAD_KBM", if self.settings.kbm_input { "1" } else { "0" })
-            .env("PAD_MERGE_PORT0", if self.settings.merge_port0 { "1" } else { "0" })
-            .env("PS3_LANG", if self.settings.language.eq_ignore_ascii_case("French") { "2" } else { "1" })
-            .env("RAMAPORT_LANG", &self.settings.language);
-        if self.settings.render_scale != "auto" {
-            cmd.env("RES_SCALE", &self.settings.render_scale);
-        }
-        if self.settings.gpu_id != "auto" && !self.settings.gpu_id.is_empty() {
-            cmd.env("D3D12_ADAPTER", &self.settings.gpu_id);
-        }
-        if !self.settings.monitor.is_empty() {
-            cmd.env("RAMAPORT_MONITOR", &self.settings.monitor);
-        }
-        if self.settings.pad_map != DEFAULT_PAD_MAP {
-            let remap: Vec<String> = self
-                .settings
-                .pad_map
-                .iter()
-                .enumerate()
-                .filter(|&(i, &phys)| i != phys)
-                .map(|(i, &phys)| format!("{}:{}", PAD_BITS[i], PAD_BITS[phys]))
-                .collect();
-            if !remap.is_empty() {
-                cmd.env("RAMAPORT_PAD_REMAP", remap.join(","));
-            }
-        }
-        {
-            let mut kmap = Vec::with_capacity(17);
-            if let Some(vk) = vk_of_key(&self.settings.key_steer_left) {
-                kmap.push(format!("sl:{vk}"));
-            }
-            if let Some(vk) = vk_of_key(&self.settings.key_steer_right) {
-                kmap.push(format!("sr:{vk}"));
-            }
-            for (i, key) in self.settings.key_map.iter().enumerate() {
-                if let Some(vk) = vk_of_key(key) {
-                    kmap.push(format!("{}:{vk}", PAD_BITS[i]));
-                }
-            }
-            if !kmap.is_empty() {
-                cmd.env("RAMAPORT_KEY_REMAP", kmap.join(","));
-            }
-        }
-        if let Some(slot) = self.slots.iter().find(|s| s.id == self.settings.save_slot) {
-            if slot.id != "default" {
-                if slot.builtin
-                    && let Some(tpl) = builtin_save_template()
-                {
-                    let save_dir = self.region.save_name();
-                    if !slot.root.join(save_dir).join("0_DATA.DAT").is_file() {
-                        let _ = copy_save_dir(&tpl, &slot.root.join(save_dir));
-                    }
-                    if !slot.root.join("NPWR00798.json").is_file()
-                        && let Some(tpl_trophy) = tpl.parent().map(|p| p.join("NPWR00798.json"))
-                        && tpl_trophy.is_file()
-                    {
-                        let _ = fs::copy(&tpl_trophy, slot.root.join("NPWR00798.json"));
-                    }
-                }
-                cmd.env("TROPHY_ROOT", &slot.root);
-            }
-            let _ = fs::create_dir_all(&slot.root);
-            cmd.env("SAVEDATA_ROOT", &slot.root);
-        }
-        if let Some(iso) = &files.iso {
-            cmd.env("PS3_ISO_PATH", iso);
-        }
-        if let Some(dir) = game_exe.parent() {
-            cmd.current_dir(dir);
-        }
+        let mut cmd = build_game_command(&game_exe, &files, &self.settings, self.region, &self.slots);
         match cmd.spawn() {
             Ok(child) => {
                 *self.child.lock().unwrap() = Some(child);
@@ -1253,7 +1144,149 @@ impl App {
     }
 }
 
+static DATA_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+fn managed_by_recomplauncher() -> bool {
+    std::env::var("RECOMPLAUNCHER").as_deref() == Ok("1")
+}
+
+fn build_game_command(
+    game_exe: &Path,
+    files: &LaunchFiles,
+    settings: &Settings,
+    region: Region,
+    slots: &[SaveSlot],
+) -> Command {
+    let (w, h) = settings.size.split_once('x').unwrap_or(("1920", "1080"));
+    let fps = settings.rate.split_whitespace().next().unwrap_or("60");
+    let mut cmd = Command::new(game_exe);
+    let log_path = profile_dir().join("game.log");
+    let _ = fs::create_dir_all(profile_dir());
+    if let Ok(log_file) = fs::File::create(&log_path)
+        && let Ok(err_file) = log_file.try_clone()
+    {
+        cmd.stdout(std::process::Stdio::from(log_file))
+            .stderr(std::process::Stdio::from(err_file));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::piped())
+            .env("RAMAPORT_LAUNCHER_PIPE", "1");
+    }
+    cmd.arg(&files.eboot)
+        .env("PS3_CARS3_PRX", &files.prx)
+        .env("PS3_VFS_ROOT", &files.root)
+        .env_remove("PS3_ISO_PATH")
+        .env("PS3_VERBOSE", "0")
+        .env("PS3_TITLE", "Cars: Race-O-Rama")
+        .env("PS3_CLEAN_TITLE", "1")
+        .env("GCM_DEFAULT_CTX_REPOINT", "1")
+        .env("GCM_FIFO_FRAGMENTS", "1")
+        .env("VP_NOFIXPROJ", "1")
+        .env("SPURS_APPEND_CHAIN", "1")
+        .env("LOD_SKY_ONLY", "0")
+        .env("LOD_DIST_SCALE", if settings.high_lod { "2.0" } else { "1" })
+        .env("DEPTH_BLUR", if settings.depth_blur { "1" } else { "0" })
+        .env("RAMAPORT_SKIP_INTRO", if settings.skip_intro { "1" } else { "0" })
+        .env("CULL_VP_SCALE", "0")
+        .env("GCM_REF_GAP_US", "10")
+        .env("RAMAPORT_WIDTH", w)
+        .env("RAMAPORT_HEIGHT", h)
+        .env("RAMAPORT_MODE", &settings.mode)
+        .env("RAMAPORT_FPS", fps)
+        .env("RAMAPORT_VSYNC", if settings.vsync { "1" } else { "0" })
+        .env("RAMAPORT_HUD", if settings.perf_hud { "1" } else { "0" })
+        .env("RAMAPORT_FOV", &settings.fov)
+        .env("RAMAPORT_UW_HUD", &settings.uw_hud)
+        .env("RAMAPORT_VIBRATION", settings.vibration.to_string())
+        .env("RAMAPORT_VOLUME", settings.volume.to_string())
+        .env("TEX_ANISO", &settings.aniso)
+        .env("SHADOWS", if settings.shadows { "1" } else { "0" })
+        .env("TEX_MIPS", if settings.mipmaps { "1" } else { "0" })
+        .env("PAD_KBM", if settings.kbm_input { "1" } else { "0" })
+        .env("PAD_MERGE_PORT0", if settings.merge_port0 { "1" } else { "0" })
+        .env("PS3_LANG", if settings.language.eq_ignore_ascii_case("French") { "2" } else { "1" })
+        .env("RAMAPORT_LANG", &settings.language);
+    if settings.render_scale != "auto" {
+        cmd.env("RES_SCALE", &settings.render_scale);
+    }
+    if settings.gpu_id != "auto" && !settings.gpu_id.is_empty() {
+        cmd.env("D3D12_ADAPTER", &settings.gpu_id);
+    }
+    if !settings.monitor.is_empty() {
+        cmd.env("RAMAPORT_MONITOR", &settings.monitor);
+    }
+    if settings.pad_map != DEFAULT_PAD_MAP {
+        let remap: Vec<String> = settings
+            .pad_map
+            .iter()
+            .enumerate()
+            .filter(|&(i, &phys)| i != phys)
+            .map(|(i, &phys)| format!("{}:{}", PAD_BITS[i], PAD_BITS[phys]))
+            .collect();
+        if !remap.is_empty() {
+            cmd.env("RAMAPORT_PAD_REMAP", remap.join(","));
+        }
+    }
+    {
+        let mut kmap = Vec::with_capacity(17);
+        if let Some(vk) = vk_of_key(&settings.key_steer_left) {
+            kmap.push(format!("sl:{vk}"));
+        }
+        if let Some(vk) = vk_of_key(&settings.key_steer_right) {
+            kmap.push(format!("sr:{vk}"));
+        }
+        for (i, key) in settings.key_map.iter().enumerate() {
+            if let Some(vk) = vk_of_key(key) {
+                kmap.push(format!("{}:{vk}", PAD_BITS[i]));
+            }
+        }
+        if !kmap.is_empty() {
+            cmd.env("RAMAPORT_KEY_REMAP", kmap.join(","));
+        }
+    }
+    if let Some(slot) = slots.iter().find(|s| s.id == settings.save_slot) {
+        if slot.id != "default" {
+            if slot.builtin
+                && let Some(tpl) = builtin_save_template()
+            {
+                let save_dir = region.save_name();
+                if !slot.root.join(save_dir).join("0_DATA.DAT").is_file() {
+                    let _ = copy_save_dir(&tpl, &slot.root.join(save_dir));
+                }
+                if !slot.root.join("NPWR00798.json").is_file()
+                    && let Some(tpl_trophy) = tpl.parent().map(|p| p.join("NPWR00798.json"))
+                    && tpl_trophy.is_file()
+                {
+                    let _ = fs::copy(&tpl_trophy, slot.root.join("NPWR00798.json"));
+                }
+            }
+            cmd.env("TROPHY_ROOT", &slot.root);
+        }
+        let _ = fs::create_dir_all(&slot.root);
+        cmd.env("SAVEDATA_ROOT", &slot.root);
+    }
+    if let Some(iso) = &files.iso {
+        cmd.env("PS3_ISO_PATH", iso);
+    }
+    if let Some(dir) = game_exe.parent() {
+        cmd.current_dir(dir);
+    }
+    cmd
+}
+
 fn profile_dir() -> PathBuf {
+    if let Some(dir) = DATA_DIR_OVERRIDE.get() {
+        return dir.clone();
+    }
+    if let Some(dir) = std::env::var_os("RAMAPORT_DATA_DIR")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir);
+    }
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
@@ -1720,7 +1753,82 @@ fn open_url(url: &str) -> Result<(), String> {
     result.map(|_| ()).map_err(|e| e.to_string())
 }
 
+fn run_cli_mode(args: &[String]) -> Option<i32> {
+    let mut play = false;
+    let mut prepare_only = false;
+    let mut game: Option<PathBuf> = None;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--play" => play = true,
+            "--prepare-only" => prepare_only = true,
+            "--game" if i + 1 < args.len() => {
+                i += 1;
+                game = Some(PathBuf::from(&args[i]));
+            }
+            "--data-dir" if i + 1 < args.len() => {
+                i += 1;
+                data_dir = Some(PathBuf::from(&args[i]));
+            }
+            s if s.starts_with("--game=") => game = Some(PathBuf::from(&s[7..])),
+            s if s.starts_with("--data-dir=") => data_dir = Some(PathBuf::from(&s[11..])),
+            _ => {}
+        }
+        i += 1;
+    }
+    if !play && !prepare_only {
+        return None;
+    }
+    if let Some(dir) = data_dir {
+        let _ = DATA_DIR_OVERRIDE.set(dir);
+    }
+    let settings_path = profile_dir().join("settings.ini");
+    let mut settings = Settings::load(&settings_path);
+    let src = game.unwrap_or_else(|| PathBuf::from(&settings.game_dir));
+    if src.as_os_str().is_empty() {
+        println!("wrong-input game No Cars: Race-O-Rama ISO or game folder was provided.");
+        return Some(1);
+    }
+    let Some(disc) = Disc::open(&src) else {
+        println!("wrong-input game Not a valid Cars: Race-O-Rama (BLUS30319 / BLES00620) ISO or extracted folder.");
+        return Some(1);
+    };
+    if prepare_only {
+        println!("progress 0.2 Preparing Cars: Race-O-Rama ({}) executables", disc.region.id());
+    }
+    let files = match disc.prepare(&profile_dir().join("iso_cache"), &disc_decryptors()) {
+        Ok(f) => f,
+        Err(err) => {
+            eprintln!("Failed to prepare game: {err}");
+            return Some(1);
+        }
+    };
+    if prepare_only {
+        println!("progress 1 Ready");
+        return Some(0);
+    }
+    settings.game_dir = src.to_string_lossy().into_owned();
+    let Some(game_exe) = find_game_exe() else {
+        eprintln!("RamaPortGame.exe was not found next to RamaPort.exe");
+        return Some(1);
+    };
+    let slots = discover_save_slots(disc.region);
+    let mut cmd = build_game_command(&game_exe, &files, &settings, disc.region, &slots);
+    match cmd.status() {
+        Ok(st) => Some(st.code().unwrap_or(0)),
+        Err(err) => {
+            eprintln!("Could not launch RamaPortGame.exe: {err}");
+            Some(1)
+        }
+    }
+}
+
 fn main() {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = run_cli_mode(&raw_args) {
+        std::process::exit(code);
+    }
     #[cfg(windows)]
     rune::set_app_icon_resource(1);
     let spec = AppSpec {

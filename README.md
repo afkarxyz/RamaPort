@@ -5,7 +5,7 @@
 [![Release](https://img.shields.io/github/v/release/afkarxyz/RamaPort?color=8b5cf6&labelColor=black&logo=github&label=Release)](https://github.com/afkarxyz/RamaPort/releases/latest)
 ![Renderer: Direct3D 12](https://img.shields.io/badge/Renderer-Direct3D%2012-0078d4?labelColor=black)
 
-An unofficial native Windows x64 port of *Cars: Race-O-Rama* (PS3).
+An unofficial native PC port (Windows x64 static recompilation) of *Cars: Race-O-Rama* for the PlayStation 3.
 
 [**Download for Windows (Latest)**](https://github.com/afkarxyz/RamaPort/releases/latest)
 

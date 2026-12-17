@@ -9,7 +9,7 @@ An unofficial native PC port (Windows x64 static recompilation) of *Cars: Race-O
 
 [**Download for Windows (Latest)**](https://github.com/afkarxyz/RamaPort/releases/latest)
 
-<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+<a href="https://recomplauncher.com/game/ramaport"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 
 > **No game dump is included.** You need a dump of your own *Cars: Race-O-Rama* PS3 disc. RamaPort has been tested with the US (**BLUS30319**) and European (**BLES00620**) editions, both at app version 01.00. This project is not affiliated with or endorsed by Disney/Pixar, THQ, Incinerator Studios, or Sony Interactive Entertainment. All trademarks belong to their respective owners.
 

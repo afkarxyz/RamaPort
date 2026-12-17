@@ -570,6 +570,8 @@ typedef struct {
      * extended. */
     u32                   merge_first_end;
     int                   merge_prev_draw;
+    u32                   merge_quads_end;
+    int                   merge_prev_quads;
     ID3D12DescriptorHeap* rt_rtv_heap;          /* MAX_OFF_RTS RTVs (CPU only)   */
 
     /* Frame-parity double buffering for the per-draw upload streams (vp_vb
@@ -12068,7 +12070,7 @@ static void frame_split_check(void)
 {
     const u32 n = s_d3d.draw_count, cap = frame_split_cap();
     if (n + 64u < cap) return;                       /* fast path: room left */
-    if (n < cap && s_d3d.merge_prev_draw) return;   /* let a BEGIN/END triangle stream finish merging */
+    if (n < cap && (s_d3d.merge_prev_draw || s_d3d.merge_prev_quads)) return;   /* let a BEGIN/END stream finish merging */
     if (!s_d3d.initialized) return;
     if (!frame_split_on()) { if (n >= s_max_draws) s_capfull_win++; return; }
     int disp = recs_have_display();   /* v219l */
@@ -12084,6 +12086,7 @@ static void frame_split_check(void)
     render_frame();
     s_present_this_frame = 1;
     s_d3d.merge_prev_draw = 0;
+    s_d3d.merge_prev_quads = 0;
 }
 
 /* ---------------------------------------------------------------------------
@@ -13387,15 +13390,27 @@ static u32 upload_quads_vp(const rsx_state* state, u32 first, u32 count)
     u32 maxv = (s_vp_max_verts * 256u - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
     if (quads * 6 > maxv) quads = maxv / 6;
     VPSlot* out = (VPSlot*)(vp_cur_base() + s_d3d.vp_vb_offset);
+    static int s_vtx_dump = -1;
+    if (s_vtx_dump < 0) s_vtx_dump = getenv("VTX_DUMP") ? 1 : 0;
+    const int fast_vf = (s_vf_ok && !state->imm_active);
+    VFAttr vfa[16];
+    if (fast_vf) memcpy(vfa, s_vfa, sizeof vfa);
+    const size_t vbytes = (size_t)s_vpk * sizeof(VPSlot);
     u32 o = 0;
     for (u32 q = 0; q < quads; q++) {
         VPSlot c[4][16];
-        for (u32 k = 0; k < 4; k++)
-            read_vp_vertex(state, first + q*4 + k, c[k]);
+        u32 base_v = first + q * 4u;
+        if (fast_vf) {
+            for (u32 k = 0; k < 4; k++)
+                read_vp_vertex_fast_p(state, vfa, base_v + k, c[k]);
+        } else {
+            for (u32 k = 0; k < 4; k++)
+                read_vp_vertex(state, base_v + k, c[k]);
+        }
         /* quad -> two triangles (perimeter winding) */
         static const int idx[6] = {0,1,2, 0,2,3};
-        for (int t = 0; t < 6; t++) { memcpy(&out[o*s_vpk], c[idx[t]], s_vpk * sizeof(VPSlot)); o++; }
-        if (getenv("VTX_DUMP")) { static int _n=0; if ((_n < 4 && _n++ < 4)) {
+        for (int t = 0; t < 6; t++) { memcpy(&out[o*s_vpk], c[idx[t]], vbytes); o++; }
+        if (s_vtx_dump) { static int _n=0; if ((_n < 4 && _n++ < 4)) {
             FILE* f = fopen("vtx_dump.txt", _n==1 ? "w" : "a");
             if (f) { for (u32 k = 0; k < 4; k++)
                 fprintf(f, "q%02d v%u a0=(%.3f,%.3f,%.3f,%.3f) a8=(%.3f,%.3f)\n", _n, k,
@@ -13530,6 +13545,9 @@ static u32 upload_quads_vp_indexed(const rsx_state* state, u32 first, u32 count)
     u32 maxv = (s_vp_max_verts * 256u - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
     if (quads * 6 > maxv) quads = maxv / 6;
     VPSlot* out = (VPSlot*)(vp_cur_base() + s_d3d.vp_vb_offset);
+    static int s_vtx_dump_idx = -1;
+    if (s_vtx_dump_idx < 0) s_vtx_dump_idx = getenv("VTX_DUMP") ? 1 : 0;
+    const size_t vbytes = (size_t)s_vpk * sizeof(VPSlot);
     u32 o = 0;
     for (u32 q = 0; q < quads; q++) {
         VPSlot c[4][16];
@@ -13537,8 +13555,8 @@ static u32 upload_quads_vp_indexed(const rsx_state* state, u32 first, u32 count)
         for (u32 k = 0; k < 4; k++)
             read_vp_vertex_memo(state, read_guest_index(state, first + q*4 + k), c[k]);
         static const int idx[6] = {0,1,2, 0,2,3};
-        for (int t = 0; t < 6; t++) { memcpy(&out[o*s_vpk], c[idx[t]], s_vpk * sizeof(VPSlot)); o++; }
-        if (getenv("VTX_DUMP")) { static int _n=0; if ((_n < 6 && _n++ < 6)) {
+        for (int t = 0; t < 6; t++) { memcpy(&out[o*s_vpk], c[idx[t]], vbytes); o++; }
+        if (s_vtx_dump_idx) { static int _n=0; if ((_n < 6 && _n++ < 6)) {
             FILE* f = fopen("vtx_dump.txt", _n==1 ? "w" : "a");
             if (f) {
                 const float* vs_ = state->viewport_scale;
@@ -13900,9 +13918,29 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
          * off-screen. Untextured VP draws now render via the colour PSO. */
         if (s_d3d.vp_vb_mapped && s_d3d.vp_root_sig) {
             vp_pack_begin(s_d3d.current_rsx_state);
-    vp_reserve(vp_expanded(primitive, count));
+            vp_reserve(vp_expanded(primitive, count));
             u32 rec = s_d3d.vp_vb_offset, rec_chunk = s_vpc_cur;
             u32 emitted = upload_quads_vp(s_d3d.current_rsx_state, first, count);
+            /* Merge consecutive QUADS DRAW_ARRAYS batches inside a single
+             * BEGIN/END (e.g. stadium crowd billboards split into 256-vertex
+             * RSX chunks) into one D3D12DrawRecord, avoiding redundant CB/state
+             * capture and draw-call overhead per chunk. */
+            if (emitted && s_d3d.merge_prev_quads && s_d3d.draw_count > 0 &&
+                s_d3d.merge_quads_end == first && (count & 3u) == 0) {
+                D3D12DrawRecord* pv = &s_d3d.draws[s_d3d.draw_count - 1];
+                u32 fpnow = s_d3d.current_rsx_state
+                            ? s_d3d.current_rsx_state->shader_program : 0;
+                u32 epnow = s_d3d.current_rsx_state
+                            ? s_d3d.current_rsx_state->begin_epoch : 0;
+                if (pv->is_vp && pv->topology == RSX_TOPOLOGY_TRIANGLES &&
+                    pv->fp_addr == fpnow && pv->begin_epoch == epnow &&
+                    pv->vb_chunk == rec_chunk && pv->vb_stride == VP_VERT_STRIDE &&
+                    pv->vb_byte_offset + pv->vertex_count * VP_VERT_STRIDE == rec) {
+                    pv->vertex_count += emitted;
+                    s_d3d.merge_quads_end = first + count;
+                    return;
+                }
+            }
             if (emitted && s_d3d.draw_count < s_max_draws) {
                 D3D12DrawRecord* dr = &s_d3d.draws[s_d3d.draw_count];
                 dr->vb_byte_offset = rec;
@@ -13916,8 +13954,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
                 dr->fp_exp32 = s_d3d.current_rsx_state ?
                     fp_ctrl_bits(s_d3d.current_rsx_state->shader_control) : 1;
                 dr->cull = rsx_cull_key(s_d3d.current_rsx_state); dr->sref = s_d3d.current_rsx_state ? (s_d3d.current_rsx_state->stencil_ref & 0xFFu) : 0; rec_zrange(dr);
-        dr->begin_epoch = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->begin_epoch : 0;
-            dr->begin_epoch = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->begin_epoch : 0;
+                dr->begin_epoch = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->begin_epoch : 0;
                 dr->cmask = 0xF;
                 if (s_d3d.current_rsx_state) {
                     u32 _cm = s_d3d.current_rsx_state->color_mask;
@@ -13949,12 +13986,13 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
                 dr->is_clear = 0;
                 dr->blend = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->blend_enable : 1;
                 dr->blend_key = rsx_blend_key(s_d3d.current_rsx_state, dr->blend); if (dr->mrtk & (1u << 20)) dr->blend_key = rsx_blend_key(s_d3d.current_rsx_state, 1);   /* v91 */
-                if (getenv("BLENDDBG")) { static u32 seen[32]; static int ns=0;
+                { static int s_blenddbg = -1; if (s_blenddbg < 0) s_blenddbg = getenv("BLENDDBG") ? 1 : 0;
+                  if (s_blenddbg) { static u32 seen[32]; static int ns=0;
                     u32 k = (dr->blend ? 0x80000000u : 0u) | dr->blend_key;
                     int f=0; for (int i=0;i<ns;i++) if (seen[i]==k) f=1;
                     if (!f && ns<32) { seen[ns++]=k;
                         fprintf(stderr, "[BLEND] enable=%d key=0x%X%c",
-                                dr->blend, dr->blend_key, 10); } }
+                                dr->blend, dr->blend_key, 10); } } }
                 dr->rt_off = current_rt_off(&dr->rt_w, &dr->rt_h, dr->rt_mrt); rec_zeta(dr);
                 dr->rt_fmt = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->surface_format : 0;
                 if (s_d3d.current_rsx_state) {
@@ -13967,6 +14005,9 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
                 vp_record_cb(s_d3d.draw_count, dr->vs_idx, dr);
                 if (samp_pack_on()) dr->samp_tbl = samp_table_for_draw(dr);   /* v156 */
                 s_d3d.draw_count++;
+                s_d3d.merge_prev_draw  = 0;
+                s_d3d.merge_prev_quads = ((count & 3u) == 0);
+                s_d3d.merge_quads_end  = first + count;
             }
             return;
         }
@@ -13998,6 +14039,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
      * zero pixels (it also uploads to vp_vb, leaving the fixed-function vb empty).
      * Geometry already in clip space with no VP -- flOw's injected scene -- must
      * go down the fixed-function passthrough below instead. */
+    s_d3d.merge_prev_quads = 0;
     if ((primitive == RSX_PRIMITIVE_TRIANGLES || primitive == RSX_PRIMITIVE_TRIANGLE_STRIP
          || primitive == RSX_PRIMITIVE_TRIANGLE_FAN) &&
         s_d3d.vp_vb_mapped && s_d3d.vp_root_sig &&
@@ -15812,6 +15854,7 @@ static void d3d12_draw_indexed_one(void* ud, u32 primitive, u32 first, u32 count
         s_d3d.draw_count++;
         /* Anchor for merging the next batch of this indexed stream. */
         s_d3d.merge_prev_draw = (primitive == RSX_PRIMITIVE_TRIANGLES);
+        s_d3d.merge_prev_quads = 0;
         s_d3d.merge_first_end = first + count;
     }
 }

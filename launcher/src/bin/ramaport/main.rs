@@ -1815,8 +1815,20 @@ fn run_cli_mode(args: &[String]) -> Option<i32> {
     };
     let slots = discover_save_slots(disc.region);
     let mut cmd = build_game_command(&game_exe, &files, &settings, disc.region, &slots);
-    match cmd.status() {
-        Ok(st) => Some(st.code().unwrap_or(0)),
+    match cmd.spawn() {
+        Ok(mut child) => {
+            // Keep stdin pipe open so RamaPortGame's RAMAPORT_LAUNCHER_PIPE
+            // watchdog stays alive until the game exits (or RecompLauncher
+            // terminates RamaPort.exe, which closes the pipe cleanly).
+            let _keep_pipe_open = child.stdin.take();
+            match child.wait() {
+                Ok(st) => Some(st.code().unwrap_or(0)),
+                Err(err) => {
+                    eprintln!("Failed waiting for RamaPortGame.exe: {err}");
+                    Some(1)
+                }
+            }
+        }
         Err(err) => {
             eprintln!("Could not launch RamaPortGame.exe: {err}");
             Some(1)

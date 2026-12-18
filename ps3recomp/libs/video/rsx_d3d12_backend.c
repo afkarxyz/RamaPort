@@ -13502,15 +13502,43 @@ static u32 upload_strip_vp(const rsx_state* state, u32 first, u32 count, int fan
     if (tris * 3 > maxv) tris = maxv / 3;
     VPSlot* out = (VPSlot*)(vp_cur_base() + s_d3d.vp_vb_offset);
     u32 o = 0;
-    vp_memo_begin();
-    for (u32 t = 0; t < tris; t++) {
-        u32 i0 = fan ? 0 : t;
-        /* strip winding alternates per triangle to keep facing consistent */
-        u32 i1 = t + 1, i2 = t + 2;
-        if (!fan && (t & 1)) { u32 tmp = i1; i1 = i2; i2 = tmp; }
-        read_vp_vertex_memo(state, first + i0, &out[o*s_vpk]); o++;
-        read_vp_vertex_memo(state, first + i1, &out[o*s_vpk]); o++;
-        read_vp_vertex_memo(state, first + i2, &out[o*s_vpk]); o++;
+    if (count <= 64u) {
+        /* Fast path for small strips/fans (e.g. crowd/UI strips of 4..16 verts):
+         * convert each unique vertex once into a small L1-hot stack buffer using
+         * a local fetch-plan copy, then expand to a triangle list without
+         * touching the 4096-entry vertex memo hash table. */
+        VPSlot tmp[64][16];
+        const int fast_vf = (s_vf_ok && !state->imm_active);
+        VFAttr vfa[16];
+        if (fast_vf) memcpy(vfa, s_vfa, sizeof vfa);
+        const u32 nverts = tris + 2u;
+        if (fast_vf) {
+            for (u32 j = 0; j < nverts; j++)
+                read_vp_vertex_fast_p(state, vfa, first + j, tmp[j]);
+        } else {
+            for (u32 j = 0; j < nverts; j++)
+                read_vp_vertex(state, first + j, tmp[j]);
+        }
+        const size_t vbytes = (size_t)s_vpk * sizeof(VPSlot);
+        for (u32 t = 0; t < tris; t++) {
+            u32 i0 = fan ? 0 : t;
+            u32 i1 = t + 1, i2 = t + 2;
+            if (!fan && (t & 1)) { u32 tmpi = i1; i1 = i2; i2 = tmpi; }
+            memcpy(&out[o*s_vpk], tmp[i0], vbytes); o++;
+            memcpy(&out[o*s_vpk], tmp[i1], vbytes); o++;
+            memcpy(&out[o*s_vpk], tmp[i2], vbytes); o++;
+        }
+    } else {
+        vp_memo_begin();
+        for (u32 t = 0; t < tris; t++) {
+            u32 i0 = fan ? 0 : t;
+            /* strip winding alternates per triangle to keep facing consistent */
+            u32 i1 = t + 1, i2 = t + 2;
+            if (!fan && (t & 1)) { u32 tmp = i1; i1 = i2; i2 = tmp; }
+            read_vp_vertex_memo(state, first + i0, &out[o*s_vpk]); o++;
+            read_vp_vertex_memo(state, first + i1, &out[o*s_vpk]); o++;
+            read_vp_vertex_memo(state, first + i2, &out[o*s_vpk]); o++;
+        }
     }
     s_d3d.vp_vb_offset += o * VP_VERT_STRIDE;
     return o;

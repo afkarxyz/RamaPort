@@ -14778,6 +14778,16 @@ static int vc_lookup(const rsx_state* st, const u32* L, u32 n, u32* ib, u32* spa
         if (!merged) { lo[nr] = p0; len[nr] = l; nr++; }
     }
     if (!keyed && !store_only) return 0;
+    /* Skip VCACHE for transient SPU-written vertex buffers (e.g. Edge Geometry
+     * ring buffers written by SPU DMA PUT this frame or last frame): they have
+     * a ~0% cache hit rate, so hashing + allocating + CopyBufferRegion only
+     * wastes FIFO CPU time and evicts static meshes. Fall back to vib_build. */
+    if (!store_only && swd_use()) {
+        for (int r = 0; r < nr; r++) {
+            if (!swd_region_clean(lo[r], len[r], s_frame_no))
+                return 0;
+        }
+    }
     /* v192 VC_ASYNC: hand the hash + lookup + miss conversion to the VCACHE worker. The record only needs the
      * span (known here); the worker writes this batch's absolute cache indices into ib[] before the frame is
      * handed to the render thread (rsx_vtx_sync drains it at every point where the guest could reuse vertex

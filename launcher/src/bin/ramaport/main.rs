@@ -1197,6 +1197,8 @@ fn build_game_command(
         .env("FPR_FAST", "1")
         .env("VC_SWD", "1")
         .env("DRW", "1")
+        .env("GCM_INDEX_SETUP", "1")
+        .env("GCM_STATE_PACKET", "1")
         .env("PS3_FAST_RUNTIME", "1")
         .env("RAMAPORT_WIDTH", w)
         .env("RAMAPORT_HEIGHT", h)

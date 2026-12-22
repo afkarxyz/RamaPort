@@ -5438,6 +5438,8 @@ extern SPURS_JOB_TLS int g_spurs_job_mbox_valid;
 extern SPURS_JOB_TLS uint32_t g_spurs_tls_spu_id;
 
 #ifdef _WIN32
+/* Three helpers + the chain thread = the four geometry lanes this title sets up. Do not raise it for
+ * CPUs with more cores: a fifth lane overwrites another lane's output and tears the geometry. */
 enum { JCMT_HELPERS = 3, JCMT_MAX_BATCH = 128 };
 static INIT_ONCE          s_jcmt_once = INIT_ONCE_STATIC_INIT;
 static SRWLOCK            s_jcmt_submit_lock = SRWLOCK_INIT;

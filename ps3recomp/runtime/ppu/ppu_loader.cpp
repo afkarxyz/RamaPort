@@ -1755,7 +1755,7 @@ extern "C" void ppu_vm_gate_update(void)
     uint64_t ld = 0, st = 0;
     if (g_vm_fast_inline > 0) {
         ld = ppu_vm_size ? (uint64_t)ppu_vm_size : ~0ull;
-        if (!g_null_sweep_hi && !g_barrier_sync_watch && !s_atom)
+        if (!g_null_sweep_hi && !g_barrier_sync_watch && !s_atom && !s_dep && !g_ppu_store_observer.size)
             st = ppu_vm_size ? (ppu_vm_size > 0x1000u ? (uint64_t)ppu_vm_size - 0x1000u : 0)
                              : 0xFFFFF000ull;
     }

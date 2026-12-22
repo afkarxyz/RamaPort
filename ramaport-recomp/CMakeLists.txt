@@ -345,7 +345,21 @@ if(MSVC)
 else()
     set_source_files_properties(${RECOMP_SOURCES} PROPERTIES
         COMPILE_OPTIONS "-w;-ffp-contract=off")
+    # Guest loads and stores inline instead of one call each (see the header).
+    # SSE4.1 is already the floor of the SPU sources; here it inlines the
+    # rounding in the float-to-integer conversions.
+    set_property(SOURCE ${RECOMP_SOURCES} APPEND PROPERTY COMPILE_OPTIONS
+        -include "${CMAKE_CURRENT_SOURCE_DIR}/ppu_inline_memory.h")
+    set_property(SOURCE ${RECOMP_SOURCES} APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/ppu_inline_memory.h")
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$")
+        set_property(SOURCE ${RECOMP_SOURCES} APPEND PROPERTY COMPILE_OPTIONS -msse4.1)
+    endif()
 endif()
+# The GCM control block address (ppu_hle_inject_base, cellGcmSys.c). The inline
+# 32-bit accessors compare against it, and the runtime keeps them switched off
+# when the two disagree.
+target_compile_definitions(${PROJECT_NAME} PRIVATE PPU_INJECT_BASE_C=0x20000000u)
 
 # ---------------------------------------------------------------------------
 # Install

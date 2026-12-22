@@ -147,6 +147,20 @@ SPURS_JOB_TLS uint32_t g_spurs_job_cmd;
 SPURS_JOB_TLS int g_spurs_job_mbox_valid;
 SPURS_JOB_TLS uint32_t g_spurs_tls_spu_id;
 
+static int job_env_flag(const char* name)
+{
+    const char* e = getenv(name);
+    return (e && *e && *e != '0') ? atoi(e) > 0 ? atoi(e) : 1 : 0;
+}
+/* Cached: getenv takes the CRT environment lock, and this path runs on several
+ * workers at 1000+ jobs per frame. */
+static int job_ls_full_clear(void)
+{
+    static int v = -1;
+    if (v < 0) v = job_env_flag("SPURS_JOB_LS_FULL");
+    return v;
+}
+
 int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
                       uint32_t job_ea, uint32_t job_desc_size)
 {
@@ -188,11 +202,6 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
 
     /* ---- binary at LS 0 (PIC, so delta 0 keeps the lifted addresses) ---- */
     memcpy(ls, vm_base + ea_bin, size_bin);
-    /* Zero everything above size_bin so .bss, ioBuffer padding, oBuffer, and
-     * scratchBuffer never inherit stale floats from a previous job on tls_ctx. */
-    if (size_bin < SPU_LS_SIZE)
-        memset(ls + size_bin, 0, SPU_LS_SIZE - size_bin);
-
     /* ---- regions, following _cellSpursCheckJob's own arithmetic --------- */
     uint32_t p         = ALIGN1024(size_bin);
     /* Same rule as the scratch pointer: these are REGION BASES and stay valid
@@ -216,9 +225,25 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     uint32_t stack_top = p + ss_size;
     p += ss_size;
 
-    /* ---- cache-hinted read-only inputs ---------------------------------- */
     uint32_t dma_base   = job_ea + JH_SIZE;          /* input list ... */
     uint32_t cache_base = dma_base + n_dma * 8u;     /* ... then cache list */
+
+    /* ---- clear the job's own memory ---------------------------------------
+     * .bss, ioBuffer padding, oBuffer, scratch and stack must not inherit stale
+     * floats from the previous job on this reused context. Only the regions the
+     * descriptor declares need it: that is all the memory a job may use, and it
+     * is a few tens of KB. Clearing the whole 256 KB store for every job was a
+     * quarter of all geometry-worker time in crowded scenes and evicted L2.
+     * SPURS_JOB_LS_FULL=1 restores the full clear; =2 also reports jobs that
+     * wrote outside their declared memory. */
+    uint32_t mem_end = p;
+    for (uint32_t i = 0; i < n_cache; i++)
+        mem_end += ALIGN1024(g32(cache_base + i * 8u));
+    const uint32_t mem_declared = mem_end;
+    if (mem_end > SPU_LS_SIZE || mem_end < p || job_ls_full_clear()) mem_end = SPU_LS_SIZE;
+    if (mem_end > size_bin) memset(ls + size_bin, 0, mem_end - size_bin);
+
+    /* ---- cache-hinted read-only inputs ---------------------------------- */
     uint32_t cache_ls[4] = { 0, 0, 0, 0 };
     for (uint32_t i = 0; i < n_cache; i++) {
         uint64_t e   = g64(cache_base + i * 8u);
@@ -254,6 +279,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     if (p > ctx_ls)
         fprintf(stderr, "[spurs-job] job 0x%08X: WARNING regions reach 0x%X, "
                         "past the context at 0x%X\n", job_ea, p, ctx_ls);
+    memset(ls + ctx_ls, 0, SPU_LS_SIZE - ctx_ls);
     memcpy(ls + desc_ls, vm_base + job_ea, dsz);
 
     ls32(ls, ctx_ls + JC_IO_BUFFER, io_ls);
@@ -284,8 +310,9 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     /* SPURS_JOB_DESCDUMP=1: hexdump the guest job descriptor. The SPU derives
      * its DMA and atomic EAs from these words, so when a job spins on a
      * lock-line address that is not backed, this is what to read first. */
-    { static int _d = 0;
-      if (getenv("SPURS_JOB_DESCDUMP") && (_d < 4 && _d++ < 4)) {
+    { static int _d = 0, s_dd = -1;
+      if (s_dd < 0) s_dd = job_env_flag("SPURS_JOB_DESCDUMP");
+      if (s_dd && (_d < 4 && _d++ < 4)) {
           fprintf(stderr, "[spurs-job] desc @0x%08X (%u bytes):", job_ea, dsz);
           for (uint32_t o = 0; o < dsz && o < 128; o += 4) {
               if ((o & 31) == 0) fprintf(stderr, "\n    +%02X:", o);
@@ -296,7 +323,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
            * data (past JH_SIZE) and dump what they point at. The job reads its
            * parameters from there, so a wild DMA/atomic address usually
            * originates in one of these blocks. */
-          if (atoi(getenv("SPURS_JOB_DESCDUMP")) >= 2) {
+          if (s_dd >= 2) {
               for (uint32_t o = JH_SIZE; o < dsz && o < 128; o += 4) {
                   uint32_t v = g32(job_ea + o);
                   if (v < 0x10000u || v >= 0xD0000000u) continue;
@@ -315,7 +342,9 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
      * The header's input-DMA-list/io fields are legitimately zero for it. Dump
      * the user data + that command block so the bail path is attributable. */
     uint32_t dump_cmd = 0;
-    if (getenv("SPURS_JOB_DUMP")) {
+    static int s_jd = -1;
+    if (s_jd < 0) s_jd = getenv("SPURS_JOB_DUMP") ? 1 : 0;
+    if (s_jd) {
         uint64_t ud  = g64(job_ea + JH_SIZE);        /* desc+0x30 */
         uint32_t cmd = (uint32_t)ud;                 /* low word = EA */
         fprintf(stderr, "[spurs-job] job 0x%08X userdata: %016llX %016llX %016llX %016llX\n",
@@ -372,6 +401,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
      * noise, not a failure: the job's real work finished before the jump. */
     spu_run_with_halt(entry, pctx);
 
+    if (job_ls_full_clear() >= 2) {
+        static int n = 0, bad = 0;
+        uint32_t o = mem_declared;
+        while (o < ctx_ls && !ls[o]) o++;
+        if (o < ctx_ls && bad < 16) {
+            bad++;
+            fprintf(stderr, "[spurs-job] job 0x%08X (bin 0x%08X) wrote LS 0x%05X, past its memory end 0x%05X\n",
+                    job_ea, ea_bin, o, mem_declared);
+        }
+        if (++n % 100000 == 0)
+            fprintf(stderr, "[spurs-job] LS check: %d jobs, %d outside their memory\n", n, bad);
+    }
+
     /* Capture the job's outbound mailbox. Only copy the 256 KB LS snapshot when
      * the job actually posted a mailbox word (saves ~256 MB/frame on EdgeGeom). */
     g_spurs_job_mbox      = spu_channel_has_data(&pctx->ch_out_mbox)
@@ -391,9 +433,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
           fprintf(stderr, "[spurs-job] job 0x%08X posted mbox=0x%08X intr=0x%08X\n",
                   job_ea, g_spurs_job_mbox, g_spurs_job_mbox_intr); }
 
-    { static int s_jd = -1;
-      if (s_jd < 0) s_jd = getenv("SPURS_JOB_DUMP") ? 1 : 0;
-      if (s_jd) {
+    { if (s_jd) {
         fprintf(stderr, "[spurs-job] job 0x%08X exit: status=0x%X stop=0x%X pc=0x%05X\n",
                 job_ea, pctx->status, pctx->stop_code, pctx->pc);
         /* Post-run view of the same command block: the game polls result/status

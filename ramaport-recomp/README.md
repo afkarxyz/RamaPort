@@ -10,7 +10,7 @@ The Windows x64 target is `RamaPortGame.exe`. The tracked C++ and C sources impl
 | `recompiled/` | BLUS30319 PPU output including `ppu_recomp.h`, the function table and the split `ppu_recomp_*.cpp` units |
 | `spu/` | Lifted title workloads including `cars3_job0_edgegeom/`, the other geometry/fragment jobs and `spu_workloads.c` |
 
-Supply the title-specific lifts from your local porting workspace. The build applies the camera and flip patches to PPU units 001 and 002 in the build directory. The exact function discovery and unit split matter for these patches. The toolkit describes the underlying generation steps in its [PPU guide](../ps3recomp/docs/PPU_RECOMP.md) and [SPU guide](../ps3recomp/docs/SPU_LIFTER.md).
+Supply the title-specific lifts from your local porting workspace. The build applies the camera and flip patches to PPU units 001 and 002 in the build directory. The exact function discovery and unit split matter for these patches. For `cars3_job0_edgegeom`, also give the lifter these entry points, each ending where the function around it ends: `0x1DF4`, `0x1E1C`, `0x1E44`, `0x1E64`, `0x44B8`, `0x4554`, `0x4F30`, `0x4F48` and `0x4F78`. Discovery misses them because only computed branches reach them, and the crowd geometry is much slower without them. The toolkit describes the underlying generation steps in its [PPU guide](../ps3recomp/docs/PPU_RECOMP.md) and [SPU guide](../ps3recomp/docs/SPU_LIFTER.md).
 
 ## Build and run
 

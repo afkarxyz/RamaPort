@@ -165,6 +165,13 @@ if(PORT_ENABLE_SPU)
             list(REMOVE_ITEM SPU_LIFTED "${geom_raw}")
             list(APPEND SPU_LIFTED "${geom_input}")
             configure_file("${geom_dir}/spu_recomp.h" "${geom_stage}/edge/spu_recomp.h" COPYONLY)
+            # Only computed branches reach these blocks, so function discovery misses them. Without them the
+            # skinning loops of the crowd run in the SPU interpreter: correct, but far slower.
+            foreach(entry 01DF4 01E1C 01E44 01E64 044B8 04554 04F30 04F48 04F78)
+                if(NOT geom_code MATCHES "spu_func_000${entry}[(]spu_context[*] ctx[)] {")
+                    message(WARNING "cars3_job0_edgegeom has no function at 0x${entry}; see README.md")
+                endif()
+            endforeach()
         endif()
         list(LENGTH SPU_LIFTED SPU_IMAGE_COUNT)
         message(STATUS "Lifted SPU:      ${SPU_IMAGE_COUNT} image(s)")

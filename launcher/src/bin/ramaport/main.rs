@@ -147,6 +147,8 @@ struct Settings {
     high_lod: bool,
     depth_blur: bool,
     mipmaps: bool,
+    anti_aliasing: bool,
+    sharpening: bool,
     perf_hud: bool,
     skip_intro: bool,
     fov: String,
@@ -180,6 +182,8 @@ impl Default for Settings {
             high_lod: true,
             depth_blur: true,
             mipmaps: true,
+            anti_aliasing: true,
+            sharpening: true,
             perf_hud: true,
             skip_intro: true,
             fov: "1.00".to_owned(),
@@ -222,6 +226,8 @@ impl Settings {
                         "high_lod" => s.high_lod = as_bool(v),
                         "depth_blur" => s.depth_blur = as_bool(v),
                         "mipmaps" => s.mipmaps = as_bool(v),
+                        "anti_aliasing" => s.anti_aliasing = as_bool(v),
+                        "sharpening" => s.sharpening = as_bool(v),
                         "perf_hud" => s.perf_hud = as_bool(v),
                         "skip_intro" => s.skip_intro = as_bool(v),
                         "fov" => s.fov = v.to_owned(),
@@ -303,7 +309,7 @@ impl Settings {
             .join(",");
         let key_map_str = self.key_map.join(",");
         let body = format!(
-            "game_dir={}\nsize={}\nmode={}\nrate={}\nvsync={}\nrender_scale={}\naniso={}\nshadows={}\nhigh_lod={}\ndepth_blur={}\nmipmaps={}\nperf_hud={}\nskip_intro={}\nfov={}\nuw_hud={}\nvibration={}\nvolume={}\ngpu_id={}\nmonitor={}\nlanguage={}\nkbm_input={}\nmerge_port0={}\nslideshow_secs={}\nsave_slot={}\npad_map={}\nkey_steer_left={}\nkey_steer_right={}\nkey_map={}\n",
+            "game_dir={}\nsize={}\nmode={}\nrate={}\nvsync={}\nrender_scale={}\naniso={}\nshadows={}\nhigh_lod={}\ndepth_blur={}\nmipmaps={}\nanti_aliasing={}\nsharpening={}\nperf_hud={}\nskip_intro={}\nfov={}\nuw_hud={}\nvibration={}\nvolume={}\ngpu_id={}\nmonitor={}\nlanguage={}\nkbm_input={}\nmerge_port0={}\nslideshow_secs={}\nsave_slot={}\npad_map={}\nkey_steer_left={}\nkey_steer_right={}\nkey_map={}\n",
             self.game_dir,
             self.size,
             self.mode,
@@ -315,6 +321,8 @@ impl Settings {
             b(self.high_lod),
             b(self.depth_blur),
             b(self.mipmaps),
+            b(self.anti_aliasing),
+            b(self.sharpening),
             b(self.perf_hud),
             b(self.skip_intro),
             self.fov,
@@ -1213,6 +1221,8 @@ fn build_game_command(
         .env("TEX_ANISO", &settings.aniso)
         .env("SHADOWS", if settings.shadows { "1" } else { "0" })
         .env("TEX_MIPS", if settings.mipmaps { "1" } else { "0" })
+        .env("RAMAPORT_AA", if settings.anti_aliasing { "1" } else { "0" })
+        .env("RAMAPORT_SHARPEN", if settings.sharpening { "50" } else { "0" })
         .env("PAD_KBM", if settings.kbm_input { "1" } else { "0" })
         .env("PAD_MERGE_PORT0", if settings.merge_port0 { "1" } else { "0" })
         .env("PS3_LANG", if settings.language.eq_ignore_ascii_case("French") { "2" } else { "1" })

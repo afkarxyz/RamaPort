@@ -105,12 +105,16 @@ fn settings_round_trip_and_invalid_control_maps_restore_default_bindings() {
     s.save(&ini).unwrap();
     s.pad_map.swap(0, 3);
     s.skip_intro = false;
+    assert!(s.anti_aliasing && s.sharpening);
+    s.sharpening = false;
     s.size = "3440x1440".into();
     s.rate = "Unlimited".into();
     s.save(&ini).unwrap();
     let restored = Settings::load(&ini);
     assert_eq!(restored.pad_map, s.pad_map);
     assert!(!restored.skip_intro);
+    assert!(restored.anti_aliasing);
+    assert!(!restored.sharpening);
     assert_eq!(restored.size, s.size);
     assert_eq!(restored.rate, s.rate);
     for invalid in ["0,0,2,3,4,5,6,7,8,9,10,11,12,13,14", "1,X,0,2,3,4,5,6,7,8,9,10,11,12,13,14"] {

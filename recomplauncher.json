@@ -50,6 +50,8 @@
         "high_lod": "1",
         "depth_blur": "1",
         "mipmaps": "1",
+        "anti_aliasing": "1",
+        "sharpening": "1",
         "perf_hud": "1",
         "skip_intro": "1",
         "fov": "1.00",
@@ -129,7 +131,7 @@
     {
       "id": "render_scale",
       "label": "Internal resolution scale",
-      "help": "Internal RSX rendering scale relative to 720p. Automatic matches your display resolution.",
+      "help": "Internal RSX rendering scale relative to 720p. Automatic matches the resolution above, or renders larger for a smoother picture on graphics cards with 8 GB of memory or more.",
       "choices": [
         { "label": "Automatic", "set": { "render_scale": "auto" } },
         { "label": "1x (720p)", "set": { "render_scale": "1.0" } },
@@ -150,6 +152,26 @@
         { "label": "16x", "set": { "aniso": "16" } }
       ],
       "defaults": { "aniso": "16" }
+    },
+    {
+      "id": "anti_aliasing",
+      "label": "Anti-aliasing",
+      "help": "Smooths jagged edges in the finished picture.",
+      "choices": [
+        { "label": "On", "set": { "anti_aliasing": "1" } },
+        { "label": "Off", "set": { "anti_aliasing": "0" } }
+      ],
+      "defaults": { "anti_aliasing": "1" }
+    },
+    {
+      "id": "sharpening",
+      "label": "Sharpening",
+      "help": "Brings out texture detail.",
+      "choices": [
+        { "label": "On", "set": { "sharpening": "1" } },
+        { "label": "Off", "set": { "sharpening": "0" } }
+      ],
+      "defaults": { "sharpening": "1" }
     },
     {
       "id": "shadows",

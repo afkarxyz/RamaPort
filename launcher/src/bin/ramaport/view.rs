@@ -512,7 +512,7 @@ struct Preset {
 
 const PRESETS: [(&str, Preset); 4] = [
     ("preset-handheld", Preset { name: "Handheld (720p)", rate: "60 FPS", size: "1280x720", scale: "1", aniso: "4", shadows: false }),
-    ("preset-balanced", Preset { name: "Balanced (1080p)", rate: "60 FPS", size: "1920x1080", scale: "1.5", aniso: "8", shadows: true }),
+    ("preset-balanced", Preset { name: "Balanced (1080p)", rate: "60 FPS", size: "1920x1080", scale: "auto", aniso: "16", shadows: true }),
     ("preset-high-refresh", Preset { name: "High Refresh (1440p)", rate: "120 FPS", size: "2560x1440", scale: "2", aniso: "16", shadows: true }),
     ("preset-ultra", Preset { name: "Ultra (4K)", rate: "60 FPS", size: "3840x2160", scale: "3", aniso: "16", shadows: true }),
 ];
@@ -534,6 +534,8 @@ fn preset_button(kit: &Kit, key: &str, preset: Preset, active: bool) -> El {
                 s.aniso = preset.aniso.to_owned();
                 s.shadows = preset.shadows;
                 s.mipmaps = true;
+                s.anti_aliasing = true;
+                s.sharpening = true;
                 s.rate = preset.rate.to_owned();
                 app.dirty();
             })
@@ -705,6 +707,16 @@ fn settings(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
                 .child(setting_row(kit, "Internal Resolution", scale))
                 .child(setting_row(kit, "Texture Filtering", aniso))
                 .child(setting_row(kit, "GPU Adapter", gpu))
+                .child(setting_row(
+                    kit,
+                    "Anti-Aliasing",
+                    toggle_switch(kit, "anti-aliasing", "Anti-Aliasing", cfg.anti_aliasing, active, |s| s.anti_aliasing = !s.anti_aliasing),
+                ))
+                .child(setting_row(
+                    kit,
+                    "Sharpening",
+                    toggle_switch(kit, "sharpening", "Sharpening", cfg.sharpening, active, |s| s.sharpening = !s.sharpening),
+                ))
                 .child(setting_row(
                     kit,
                     "Dynamic Shadows",

@@ -25,6 +25,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include "rsx_getenv_cache.h"   /* cached getenv() for hot paths (2026-10-04) */
+#include "rsx_post_aa.h"
 #ifdef PS3RECOMP_DLSS
 #include "rsx_dlss.h"           /* optional NVIDIA DLAA (DLSS=1), rsx_dlss.cpp */
 /* v243K: per-draw DLSS bookkeeping only when DLSS / FSR (or its probe) is configured -> with it off the FIFO thread
@@ -9434,7 +9435,7 @@ static int atlas_reup_old(void)
  * (FRAME78 "GPU wait") goes, e.g. at RES_SCALE 3.
  * =========================================================================*/
 #define GQ_N 1024
-enum { GQ_PRE = 1, GQ_VPBEGIN = 2, GQ_POST = 3, GQ_END = 4 };
+enum { GQ_PRE = 1, GQ_VPBEGIN = 2, GQ_POST = 3, GQ_END = 4, GQ_AA = 5 };
 static ID3D12QueryHeap* s_gq_heap = NULL; static ID3D12Resource* s_gq_rb = NULL;
 static int s_gq_on = -1, s_gq_par = 0; static u32 s_gq_n[2]; static u64 s_gq_lab[2][GQ_N];
 static double s_gq_tick_ms = 0.0;
@@ -9475,6 +9476,7 @@ static void gq_label_str(u64 lab, char* o, size_t on)
 {
     if (lab == GQ_PRE) { snprintf(o, on, "before VP pass (copies, conversions)"); return; }
     if (lab == GQ_VPBEGIN) { snprintf(o, on, "VP pass start"); return; }
+    if (lab == GQ_AA) { snprintf(o, on, "anti-aliasing, sharpening"); return; }
     if (lab == GQ_POST) { snprintf(o, on, "after VP pass (composite, present copy)"); return; }
     const u32 w = (u32)(lab >> 44) & 0xFFFFF, h = (u32)(lab >> 24) & 0xFFFFF, nrt = (u32)(lab >> 8) & 0xF;
     snprintf(o, on, "%s %ux%u x%u%s", (lab & 0x10) ? "back" : "rt", w, h, nrt, (lab & 1) ? " +z" : "");
@@ -11409,6 +11411,20 @@ skip_dump_consider: ;
                            dz >= 0 ? s_zs[dz].res : NULL, dz >= 0 ? (u32)s_zs[dz].st : 0u);
     }
 #endif
+    /* Anti-aliasing and sharpening of the finished game image, before the port's overlay (DLSS / FSR do their own). */
+#ifdef PS3RECOMP_DLSS
+    if (s_rf_present && !rsx_dlss_active())
+#else
+    if (s_rf_present)
+#endif
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE ah;
+        RSX_D3D12_CPU_HEAP_START(s_d3d.rtv_heap)(s_d3d.rtv_heap, &ah);
+        ah.ptr += fi * s_d3d.rtv_descriptor_size;
+        gq_mark(GQ_AA);
+        rsx_post_aa_render(s_d3d.device, s_d3d.cmd_list, s_d3d.render_targets[fi], ah, BBW, BBH);
+        gq_mark(GQ_POST);
+    }
     /* In-game system dialogs (cellMsgDialog) drawn over the finished frame -- rsx_ui_overlay.c. */
     { extern void uiov_render(ID3D12Device*, ID3D12GraphicsCommandList*, D3D12_CPU_DESCRIPTOR_HANDLE,
                               unsigned, unsigned, DXGI_FORMAT, HWND);
@@ -16367,7 +16383,12 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
         snprintf(g_rsx_title_base, sizeof(g_rsx_title_base), "%s",
                  title ? title : "ps3recomp");
     }
-    s_d3d.hwnd = create_window(BBW, BBH, title);   /* v154: window at the internal resolution (clamped to the screen) */
+    {   /* The window takes the chosen display height, whatever size the picture is rendered at; without one it takes the
+         * internal resolution (v154). Clamped to the screen. */
+        const char* rhe = getenv("RAMAPORT_HEIGHT");
+        const u32 wh = (rhe && atoi(rhe) >= 480) ? (u32)atoi(rhe) : BBH;
+        s_d3d.hwnd = create_window((u32)((u64)BBW * wh / BBH), wh, title);
+    }
     {   /* Honor launcher Display Mode on startup (Borderless / Fullscreen) */
         const char* dm = getenv("RAMAPORT_MODE");
         if (s_d3d.hwnd && dm && (!_stricmp(dm, "Borderless") || !_stricmp(dm, "Fullscreen"))) {

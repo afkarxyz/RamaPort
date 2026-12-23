@@ -198,6 +198,7 @@ endif()
 
 add_executable(${PROJECT_NAME}
     title_display.cpp
+    auto_scale.cpp
     main.cpp
     stubs.cpp
     ${PS3RECOMP_SCAFFOLD}

@@ -37,6 +37,8 @@
  * passthrough to <windows.h>; off Windows the toolkit's shim supplies the same
  * names over pthreads and mmap, so the call sites below are written once. */
 #include "win32_compat.h"
+#include "auto_scale.h"
+#include <string>
 
 #include <stdint.h>
 #include <stdio.h>
@@ -540,11 +542,8 @@ int main(int argc, char** argv)
         const char* rw = getenv("RAMAPORT_WIDTH");
         int h = rh ? atoi(rh) : 0;
         if (h <= 0 && rw) h = (atoi(rw) * 9) / 16;
-        if (h >= 2160)      _putenv("RES_SCALE=3.0");
-        else if (h >= 1600) _putenv("RES_SCALE=2.2222");
-        else if (h >= 1440) _putenv("RES_SCALE=2.0");
-        else if (h >= 1080) _putenv("RES_SCALE=1.5");
-        else if (h >= 900)  _putenv("RES_SCALE=1.25");
+        const double scale = ramaport_auto_scale(h);
+        if (scale > 1.0) _putenv_s("RES_SCALE", std::to_string(scale).c_str());
     }
 #endif
 

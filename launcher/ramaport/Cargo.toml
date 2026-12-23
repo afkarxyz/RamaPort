@@ -1,6 +1,6 @@
 [package]
 name = "ramaport"
-version = "1.0.14"
+version = "1.0.15"
 edition = "2024"
 rust-version = "1.100.1"
 license = "GPL-2.0-or-later"

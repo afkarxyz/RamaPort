@@ -107,6 +107,8 @@ fn settings_round_trip_and_invalid_control_maps_restore_default_bindings() {
     s.skip_intro = false;
     assert!(s.anti_aliasing && s.sharpening);
     s.sharpening = false;
+    assert_eq!(s.glyph_style, "auto");
+    s.glyph_style = "xbox".into();
     s.size = "3440x1440".into();
     s.rate = "Unlimited".into();
     s.save(&ini).unwrap();
@@ -115,6 +117,9 @@ fn settings_round_trip_and_invalid_control_maps_restore_default_bindings() {
     assert!(!restored.skip_intro);
     assert!(restored.anti_aliasing);
     assert!(!restored.sharpening);
+    assert_eq!(restored.glyph_style, "xbox");
+    fs::write(&ini, "glyph_style=sega\n").unwrap();
+    assert_eq!(Settings::load(&ini).glyph_style, "auto");
     assert_eq!(restored.size, s.size);
     assert_eq!(restored.rate, s.rate);
     for invalid in ["0,0,2,3,4,5,6,7,8,9,10,11,12,13,14", "1,X,0,2,3,4,5,6,7,8,9,10,11,12,13,14"] {

@@ -195,6 +195,9 @@ static void pad_note_device(int kbm)
         static int n = 0; if ((n < 40 && n++ < 40)) { printf("[cellPad] v193 input device -> %s (button prompts follow)\n", kbm ? "keyboard/mouse" : "controller"); fflush(stdout); }
     }
 }
+/* The controller the player used last, for the pictures of the button prompts (rsx_xbox_glyphs.c):
+ * 1 = Xbox (XInput), 0 = PlayStation or another one read through SDL3, -1 = none yet. */
+volatile int g_pad_xbox = -1;
 volatile int g_pad_mouse_captured = 0;   /* read by the D3D12 window proc (WM_SETCURSOR) */
 /* v153 RAW MOUSE: the D3D12 window registers for WM_INPUT and adds the device's raw counts here (no Windows
  * pointer acceleration, no counts lost between GetCursorPos and SetCursorPos, no clamping at the screen edge
@@ -878,6 +881,21 @@ static int pad_host_active(const PadHostState* h)
            pad_stick_dist_u8(h->analog_rx, h->analog_ry) > 20);
 }
 
+/* Called with only the XInput pads in s_host_state. Tools like DS4Windows show one PlayStation controller twice, also as
+ * an XInput pad: XInput counts only when no SDL3 pad was used in the last second, so the prompts do not flip. */
+static void pad_note_layout(void)
+{
+    static unsigned long long sdl_used = 0;
+    PadSdlPad sp[PAD_MAX_HOST_PORTS];
+    const int ns = pad_sdl3_get(sp, PAD_MAX_HOST_PORTS);
+    int xi = 0, xi_active = 0, sdl_active = 0;
+    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) { xi |= s_host_state[i].connected; xi_active |= pad_host_active(&s_host_state[i]); }
+    for (int k = 0; k < ns; k++) sdl_active |= pad_sdl_active(&sp[k]);
+    if (sdl_active) { sdl_used = pad_now_ms(); g_pad_xbox = 0; }
+    else if (xi_active && pad_now_ms() - sdl_used > 1000) g_pad_xbox = 1;
+    else if (g_pad_xbox < 0 && (xi || ns > 0)) g_pad_xbox = ns <= 0;
+}
+
 static void pad_assign_from_sdl(PadHostState* h, const PadSdlPad* p)
 {
     const u16 b = p->buttons;
@@ -1196,6 +1214,7 @@ static void pad_poll_backend_do(void)
 #if PAD_BACKEND_XINPUT
     pad_poll_xinput();
 #ifdef PS3RECOMP_SDL3
+    pad_note_layout();
     pad_merge_sdl3();   /* PlayStation / Steam controllers into the ports XInput left empty */
 #endif
 #elif PAD_BACKEND_SDL2

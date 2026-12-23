@@ -101,6 +101,8 @@ const ANISO_MODES: &[(&str, &str)] = &[
     ("8", "8× Anisotropic"),
     ("16", "16× Anisotropic"),
 ];
+/// "off" keeps the pictures the game has, as in PistonPort's setting of the same name.
+const BUTTON_ICONS: &[(&str, &str)] = &[("auto", "Auto"), ("off", "PlayStation"), ("xbox", "Xbox")];
 const SLIDESHOW_INTERVALS: &[(&str, &str)] = &[
     ("0", "Off"),
     ("4", "4 Seconds"),
@@ -154,6 +156,7 @@ struct Settings {
     fov: String,
     uw_hud: String,
     vibration: u32,
+    glyph_style: String,
     volume: u32,
     gpu_id: String,
     monitor: String,
@@ -189,6 +192,7 @@ impl Default for Settings {
             fov: "1.00".to_owned(),
             uw_hud: "edges".to_owned(),
             vibration: 100,
+            glyph_style: "auto".to_owned(),
             volume: 100,
             gpu_id: "auto".to_owned(),
             monitor: String::new(),
@@ -248,6 +252,7 @@ impl Settings {
                                 s.volume = n.min(200);
                             }
                         }
+                        "glyph_style" if BUTTON_ICONS.iter().any(|(k, _)| *k == v) => s.glyph_style = v.to_owned(),
                         "gpu_id" => s.gpu_id = v.to_owned(),
                         "monitor" => s.monitor = v.to_owned(),
                         "language" => s.language = v.to_owned(),
@@ -309,7 +314,7 @@ impl Settings {
             .join(",");
         let key_map_str = self.key_map.join(",");
         let body = format!(
-            "game_dir={}\nsize={}\nmode={}\nrate={}\nvsync={}\nrender_scale={}\naniso={}\nshadows={}\nhigh_lod={}\ndepth_blur={}\nmipmaps={}\nanti_aliasing={}\nsharpening={}\nperf_hud={}\nskip_intro={}\nfov={}\nuw_hud={}\nvibration={}\nvolume={}\ngpu_id={}\nmonitor={}\nlanguage={}\nkbm_input={}\nmerge_port0={}\nslideshow_secs={}\nsave_slot={}\npad_map={}\nkey_steer_left={}\nkey_steer_right={}\nkey_map={}\n",
+            "game_dir={}\nsize={}\nmode={}\nrate={}\nvsync={}\nrender_scale={}\naniso={}\nshadows={}\nhigh_lod={}\ndepth_blur={}\nmipmaps={}\nanti_aliasing={}\nsharpening={}\nperf_hud={}\nskip_intro={}\nfov={}\nuw_hud={}\nvibration={}\nglyph_style={}\nvolume={}\ngpu_id={}\nmonitor={}\nlanguage={}\nkbm_input={}\nmerge_port0={}\nslideshow_secs={}\nsave_slot={}\npad_map={}\nkey_steer_left={}\nkey_steer_right={}\nkey_map={}\n",
             self.game_dir,
             self.size,
             self.mode,
@@ -328,6 +333,7 @@ impl Settings {
             self.fov,
             self.uw_hud,
             self.vibration,
+            self.glyph_style,
             self.volume,
             self.gpu_id,
             self.monitor,
@@ -1217,6 +1223,7 @@ fn build_game_command(
         .env("RAMAPORT_FOV", &settings.fov)
         .env("RAMAPORT_UW_HUD", &settings.uw_hud)
         .env("RAMAPORT_VIBRATION", settings.vibration.to_string())
+        .env("RAMAPORT_BUTTON_ICONS", &settings.glyph_style)
         .env("RAMAPORT_VOLUME", settings.volume.to_string())
         .env("TEX_ANISO", &settings.aniso)
         .env("SHADOWS", if settings.shadows { "1" } else { "0" })

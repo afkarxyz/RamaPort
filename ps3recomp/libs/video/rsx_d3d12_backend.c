@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include "rsx_getenv_cache.h"   /* cached getenv() for hot paths (2026-10-04) */
 #include "rsx_post_aa.h"
+#include "rsx_xbox_glyphs.h"
 #ifdef PS3RECOMP_DLSS
 #include "rsx_dlss.h"           /* optional NVIDIA DLAA (DLSS=1), rsx_dlss.cpp */
 /* v243K: per-draw DLSS bookkeeping only when DLSS / FSR (or its probe) is configured -> with it off the FIFO thread
@@ -5757,6 +5758,12 @@ static inline int kg_hit(u32 w, u32 h, u32 basef, int cube, u32 cs)
         if (s_kg[i].w == w && s_kg[i].h == h && s_kg[i].fmt == basef && s_kg[i].csum == cs) return i + 1;
     return 0;
 }
+/* the game's button font while Xbox buttons are shown (rsx_xbox_glyphs.c); same scheme as the KBM icons above */
+#define XG_CSUM 0x58424F58u
+static inline int xg_hit(u32 w, u32 h, u32 basef, int cube, u32 cs)
+{
+    return !cube && basef == 0x88u && w == 512u && h == 512u && cs == XBOX_GLYPHS_CSUM;
+}
 /* ---- v228 TEXCS: the frame's texture checksums in parallel at the top of the prepass --------------------------
  * Every cached texture bound in a frame is re-validated once per frame (tex_csum_faces / tex_csum_dense below:
  * 1024 sparse words). For any texture > 64 KB each sample is its own cache line, so ~1000 distinct city textures
@@ -6048,6 +6055,7 @@ static void tex_decode_d(void* dst, u32 dst_pitch, const u8* src, u32 w, u32 h, 
 static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips)
 {
     const int _kg_k = kg_want_kbm();   /* v193: one read per call (bind check and stored checksum agree) */
+    const int _xg_k = rsx_xbox_glyphs_wanted();   /* read once for the same reason */
     /* TEX_BUDGET=<n>: cap texture uploads per frame. Off by default -- it was
      * tried against the TDR and does not help, because PERF shows the upload
      * path costing 0.01s for 775 calls. Kept because it is the right lever if a
@@ -6157,6 +6165,7 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
                 cs = (basef == 0x81) ? tex_csum_dense(vm_base + c->off, nb)
                                      : tex_csum_faces(vm_base + c->off, nb, face_stride);
             if (_kg_k && kg_hit(w, h, basef, cube, cs)) cs ^= KG_CSUM_KBM;   /* v193: KBM icons are a different image */
+            if (_xg_k && xg_hit(w, h, basef, cube, cs)) cs ^= XG_CSUM;
             if (cs == c->csum) { c->used = 1; c->lru = s_tex_frame; tex_assoc_note(hh, i, assoc); return i; }
             slot = i; break;                      /* stale: fall through and redo */
         }
@@ -6335,6 +6344,9 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
             static int _n = 0; if (_n < 16) { _n++; fprintf(stderr, "[KBMGLYPH] prompt texture %d (%ux%u) -> keyboard/mouse (tex 0x%08X)%c", _e, w, h, off, 10); }
         }
     }
+    if (_xg_k && !_kg_src && w == 512u && h == 512u && basef == 0x88u &&
+        xg_hit(w, h, basef, cube, tex_csum_faces(vm_base + off, blkrow * blkrows, 0)))
+        _kg_src = rsx_xbox_glyphs_apply(vm_base + off, blkrow * blkrows);
     { static int _was = -1; if (!_kg_k && _was == 1 && w == 512u && h == 256u && basef == 0x88u) {
         static int _n = 0; if ((_n < 4 && _n++ < 4)) fprintf(stderr, "[KBMGLYPH] prompt icons -> controller%c", 10); }
       if (w == 512u && h == 256u && basef == 0x88u) _was = _kg_k; }
@@ -6857,7 +6869,8 @@ static int vp_upload_tex_slot_impl(u32 off, u32 w, u32 h, u32 fmt, int cube, u32
     { u32 nb = dxt ? (blkrow * blkrows) : (w * h * bpp);
       t->csum = ((fmt & 0x9F) == 0x81) ? tex_csum_dense(vm_base + off, nb)
                                        : tex_csum_faces(vm_base + off, nb, face_stride);
-      if (_kg_k && kg_hit(w, h, basef, cube, t->csum)) t->csum ^= KG_CSUM_KBM; }   /* v193: same rule as the bind check */
+      if (_kg_k && kg_hit(w, h, basef, cube, t->csum)) t->csum ^= KG_CSUM_KBM;     /* v193: same rule as the bind check */
+      if (_xg_k && xg_hit(w, h, basef, cube, t->csum)) t->csum ^= XG_CSUM; }
     #undef TEX_CSUM
     return slot;
 }

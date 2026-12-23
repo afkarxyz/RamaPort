@@ -57,6 +57,7 @@
         "fov": "1.00",
         "uw_hud": "edges",
         "vibration": "100",
+        "glyph_style": "auto",
         "volume": "100",
         "language": "English"
       }
@@ -234,6 +235,17 @@
         { "label": "Off", "set": { "perf_hud": "0" } }
       ],
       "defaults": { "perf_hud": "1" }
+    },
+    {
+      "id": "glyph_style",
+      "label": "Button icons",
+      "help": "Auto shows Xbox buttons while an Xbox-style controller is in use.",
+      "choices": [
+        { "label": "Auto", "set": { "glyph_style": "auto" } },
+        { "label": "PlayStation", "set": { "glyph_style": "off" } },
+        { "label": "Xbox", "set": { "glyph_style": "xbox" } }
+      ],
+      "defaults": { "glyph_style": "auto" }
     },
     {
       "id": "language",

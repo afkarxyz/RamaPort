@@ -10,7 +10,7 @@ use crate::kit::{self as ui, Placement};
 
 use crate::icons;
 use crate::{
-    ANISO_MODES, App, FOV_SCALES, KEY_CHOICES, LANGUAGES, MODES, Page, RATES, RENDER_SCALES,
+    ANISO_MODES, App, BUTTON_ICONS, FOV_SCALES, KEY_CHOICES, LANGUAGES, MODES, Page, RATES, RENDER_SCALES,
     UW_HUD_MODES,
     SIZES, SLIDESHOW_INTERVALS, SaveSlot, Settings, SettingsTab, ToastNotice,
 };
@@ -821,6 +821,22 @@ fn settings(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
                     }
                 },
             );
+            let buttons = selection(
+                "button-icons",
+                "Button Icons",
+                label_of(BUTTON_ICONS, &cfg.glyph_style, "Auto"),
+                labels(BUTTON_ICONS),
+                112.0,
+                Placement::BottomEnd,
+                app,
+                kit,
+                overlays,
+                |s, v| {
+                    if let Some(k) = key_of(BUTTON_ICONS, v) {
+                        s.glyph_style = k;
+                    }
+                },
+            );
             let vol_labels: Vec<String> = (0..=200).step_by(5).map(|v| format!("{v}%")).collect();
             let volume = selection(
                 "volume",
@@ -863,6 +879,7 @@ fn settings(app: &App, kit: &Kit, overlays: &mut Vec<El>) -> El {
                 .gap(6.0)
                 .child(section_header(kit, "Controller & Audio"))
                 .child(setting_row(kit, "Controller Vibration", vibration))
+                .child(setting_row(kit, "Button Icons", buttons))
                 .child(setting_row(kit, "Master Volume", volume))
                 .child(setting_row(
                     kit,

@@ -1164,6 +1164,26 @@ fn managed_by_recomplauncher() -> bool {
     std::env::var("RECOMPLAUNCHER").as_deref() == Ok("1")
 }
 
+/// Keep the logs of the last three sessions (`game.1.log` is the newest), so that starting the
+/// game again after a crash does not erase the log that shows it.
+fn keep_old_logs(dir: &Path) {
+    for (from, to) in [
+        ("game.2.log", "game.3.log"),
+        ("game.1.log", "game.2.log"),
+        ("game.log", "game.1.log"),
+    ] {
+        let _ = fs::rename(dir.join(from), dir.join(to));
+    }
+}
+
+/// Whether the graphics device was lost in one of the kept sessions.
+fn lost_gpu_recently(dir: &Path) -> bool {
+    const MARK: &[u8] = b"[D3D12] PRESENT FAILED";
+    ["game.1.log", "game.2.log", "game.3.log"].iter().any(|name| {
+        fs::read(dir.join(name)).is_ok_and(|log| log.windows(MARK.len()).any(|w| w == MARK))
+    })
+}
+
 fn build_game_command(
     game_exe: &Path,
     files: &LaunchFiles,
@@ -1176,6 +1196,11 @@ fn build_game_command(
     let mut cmd = Command::new(game_exe);
     let log_path = profile_dir().join("game.log");
     let _ = fs::create_dir_all(profile_dir());
+    keep_old_logs(&profile_dir());
+    if lost_gpu_recently(&profile_dir()) {
+        // Record which GPU work was running, so that a second loss can be traced.
+        cmd.env("D3D12_DRED", "1");
+    }
     if let Ok(log_file) = fs::File::create(&log_path)
         && let Ok(err_file) = log_file.try_clone()
     {

@@ -1603,6 +1603,13 @@ static int init_d3d12(u32 width, u32 height)
         }
         printf("[D3D12] Device created on default adapter (feature level 11.0)\n");
     }
+    if (s_adapter3) {   /* driver version, for reports of a lost device */
+        LARGE_INTEGER dv = {0};
+        if (SUCCEEDED(s_adapter3->lpVtbl->CheckInterfaceSupport(s_adapter3, &IID_IDXGIDevice, &dv)))
+            fprintf(stderr, "[D3D12] driver version %u.%u.%u.%u\n",
+                    (unsigned)HIWORD(dv.HighPart), (unsigned)LOWORD(dv.HighPart),
+                    (unsigned)HIWORD(dv.LowPart), (unsigned)LOWORD(dv.LowPart));
+    }
 
     /* Create command queue */
     D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
@@ -8953,13 +8960,14 @@ static volatile long s_present_fail_n = 0;
 static volatile long s_present_fail_hr = 0;
 static DWORD WINAPI d3d12_device_lost_box(LPVOID hwnd)   /* own thread: the render thread must not sit in a modal loop */
 {
+    const char* title = getenv("PS3_TITLE");
     MessageBoxA(NULL,   /* no owner: a cross-thread owner would attach to the game window's input queue */
-                "The graphics driver stopped responding (GPU device removed), so the game can no longer show "
-                "a picture.\n\nPlease restart the game. Choosing a lower Resolution in the launcher helps "
-                "if this keeps happening.\n\nWhen reporting it, send play.err.log and play.out.log "
-                "from the game folder.",
-                "inFamous -- graphics device lost", MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST);
-    (void)hwnd;
+                "The graphics driver stopped responding, so the game can no longer show a picture. "
+                "It will close when you press OK.\n\nIf this keeps happening, update the graphics driver "
+                "or choose a lower resolution.\n\nWhen reporting it, please attach game.log.",
+                title && *title ? title : "Graphics device lost", MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST);
+    /* Nothing can be drawn any more: close the window instead of leaving the game running blind. */
+    PostMessageA((HWND)hwnd, WM_CLOSE, 0, 0);
     return 0;
 }
 static void d3d12_present_failed(HRESULT ph)
@@ -16694,7 +16702,9 @@ static void d3d12_dred_report(void)
         return;
     }
     D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT bc = {0};
-    if (SUCCEEDED(dred->lpVtbl->GetAutoBreadcrumbsOutput(dred, &bc))) {
+    const HRESULT bhr = dred->lpVtbl->GetAutoBreadcrumbsOutput(dred, &bc);
+    if (FAILED(bhr)) printf("[DRED] no breadcrumbs (0x%08lX)\n", (unsigned long)bhr);
+    else {
         int nodes = 0;
         for (const D3D12_AUTO_BREADCRUMB_NODE* n = bc.pHeadAutoBreadcrumbNode; n && nodes < 8; n = n->pNext, nodes++) {
             UINT32 last = n->pLastBreadcrumbValue ? *n->pLastBreadcrumbValue : 0;

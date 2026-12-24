@@ -177,3 +177,28 @@ fn european_save_round_trips_with_the_european_directory_name() {
     export_save(&slots.join(id).join(Region::Europe.save_name()), &target).unwrap();
     assert_eq!(fs::read(target.join("0_DATA.DAT")).unwrap(), b"Europe");
 }
+
+#[test]
+fn old_logs_are_kept_for_three_sessions() {
+    let tmp = tempdir().unwrap();
+    for session in 1..=5 {
+        keep_old_logs(tmp.path());
+        fs::write(tmp.path().join("game.log"), session.to_string()).unwrap();
+    }
+    let read = |name: &str| fs::read_to_string(tmp.path().join(name)).unwrap();
+    assert_eq!(
+        [read("game.log"), read("game.1.log"), read("game.2.log"), read("game.3.log")],
+        ["5", "4", "3", "2"]
+    );
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 4);
+
+    assert!(!lost_gpu_recently(tmp.path()));
+    fs::write(tmp.path().join("game.log"), "ok\n[D3D12] PRESENT FAILED #1 hr=0x887A0005").unwrap();
+    for _ in 0..3 {
+        keep_old_logs(tmp.path());
+        assert!(lost_gpu_recently(tmp.path()));
+        fs::write(tmp.path().join("game.log"), "ok").unwrap();
+    }
+    keep_old_logs(tmp.path());
+    assert!(!lost_gpu_recently(tmp.path()));
+}

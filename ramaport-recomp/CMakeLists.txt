@@ -259,8 +259,8 @@ if(PORT_ENABLE_SPU AND CMAKE_C_COMPILER_ID MATCHES "Clang|GNU" AND CMAKE_SYSTEM_
         DEPENDS "${geom_input}" "${PS3RECOMP_DIR}/tools/spu_regcache.py"
         VERBATIM)
     file(GENERATE OUTPUT "${geom_fast}" CONTENT "${geom_src}#include \"${geom_cached}\"\n")
-    # Keep the reference floating-point comparisons and FI rounding on this image.
-    set_source_files_properties("${geom_fast}" PROPERTIES COMPILE_DEFINITIONS "SPU_USE_DISPATCH_MT;SPU_HELPERS_V130_DISABLE"
+    # Vector helpers for compares, conversions and bit shifts (bit-identical); keep the reference FI rounding.
+    set_source_files_properties("${geom_fast}" PROPERTIES COMPILE_DEFINITIONS "SPU_USE_DISPATCH_MT;SPU_HELPERS_V130_KEEP_FI"
         COMPILE_OPTIONS "-O2;-mavx2;-mfma;-ffp-contract=off" OBJECT_DEPENDS "${geom_cached}"
         INCLUDE_DIRECTORIES "${geom_dir}")
     target_sources(${PROJECT_NAME} PRIVATE geometry_dispatch.c "${geom_fast}")

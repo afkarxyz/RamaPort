@@ -334,7 +334,9 @@ static inline u128 spu__v_rotqmbi(u128 a, u128 b)  { return spu__v_qshr_bits(a, 
 #define spu_cflts   spu__v_cflts
 #define spu_csflt   spu__v_csflt
 #define spu_cuflt   spu__v_cuflt
+#ifndef SPU_HELPERS_V130_KEEP_FI   /* spu__v_fi is one fused op; a build with -ffp-contract=off rounds twice */
 #define spu_fi      spu__v_fi
+#endif
 /* frest: gather is slower than the reference on current CPUs -- not redirected */
 /* frsqest: idem */
 #define spu_shlqbii spu__v_shlqbii

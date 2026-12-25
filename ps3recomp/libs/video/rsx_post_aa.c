@@ -1,14 +1,16 @@
 /*
  * rsx_post_aa.c -- anti-aliasing and light sharpening of the finished frame for the D3D12 backend.
  *
- * One full-screen pass over the back buffer, before the port's own overlay is drawn:
+ * One full-screen pass that also puts the frame on the back buffer, before the port's own overlay is drawn. Drawing
+ * it there replaces a copy to the back buffer and a copy back out of it (a GPU hang on an RX 5600 XT stopped at the
+ * first of the two, RamaPort #6):
  *  - a pixel on an edge gets FXAA-style anti-aliasing, written from the published idea (T. Lottes): find the
  *    direction of the edge, search along it for its ends and move the sample towards the other side of the edge;
  *  - every other pixel gets contrast-limited sharpening from the four neighbours the edge test has already read.
  *    It fades out towards the edge threshold, so it never brings back the edges the first part softened.
  *
- * RAMAPORT_AA=1 and RAMAPORT_SHARPEN=<0..100> turn the parts on (the launcher sets both); with neither the pass is
- * never created and the picture stays as the game made it. If anything here fails, the frame is shown unfiltered.
+ * RAMAPORT_AA=1 and RAMAPORT_SHARPEN=<0..100> turn the parts on (the launcher sets both); with neither the picture is
+ * drawn as the game made it. If the pass cannot be created, the frame is copied and shown unfiltered.
  */
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -37,6 +39,7 @@ static const char s_ps[] =
     "float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }\n"
     "float3 at(float2 uv) { return src.SampleLevel(smp, uv, 0).rgb; }\n"
     "float4 main(float4 pos : SV_Position) : SV_Target {\n"
+    "  if (aa == 0.0 && sharpen == 0.0) return src.Load(int3(pos.xy, 0));\n"
     "  float2 uv = pos.xy * px;\n"
     "  float4 center = src.SampleLevel(smp, uv, 0);\n"
     "  float3 m = center.rgb;\n"
@@ -83,12 +86,15 @@ static const char s_ps[] =
     "  return float4(at(uv + normal * offset), center.a);\n"
     "}\n";
 
+#define SRV_SLOTS 8u   /* more than the frames that can be in flight; slot 0 is s_copy */
 static ID3D12RootSignature*  s_root;
 static ID3D12PipelineState*  s_pso;
 static ID3D12DescriptorHeap* s_heap;
-static ID3D12Resource*       s_copy;      /* the frame as the game made it; PIXEL_SHADER_RESOURCE between frames */
+static UINT                  s_inc;
+static ID3D12Resource*       s_copy;      /* the in-place pass's source; PIXEL_SHADER_RESOURCE between frames */
 static unsigned              s_w, s_h;
-static int                   s_aa, s_sharpen, s_state;   /* s_state: 0 untried, 1 ready, -1 off or failed */
+static int                   s_aa, s_sharpen;
+static int                   s_pass, s_inplace;   /* 0 untried, 1 ready, -1 failed */
 
 static int fail(const char* what, HRESULT hr)
 {
@@ -162,6 +168,26 @@ static int create_pipeline(ID3D12Device* dev)
     return FAILED(hr) ? fail("pipeline", hr) : 1;
 }
 
+static int create_heap(ID3D12Device* dev)
+{
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {0};
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    hd.NumDescriptors = SRV_SLOTS;
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    const HRESULT hr = dev->lpVtbl->CreateDescriptorHeap(dev, &hd, &IID_ID3D12DescriptorHeap, (void**)&s_heap);
+    if (FAILED(hr)) return fail("descriptor heap", hr);
+    s_inc = dev->lpVtbl->GetDescriptorHandleIncrementSize(dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    return 1;
+}
+
+static void write_srv(ID3D12Device* dev, ID3D12Resource* res, unsigned slot)
+{
+    D3D12_CPU_DESCRIPTOR_HANDLE ch;
+    RSX_D3D12_CPU_HEAP_START(s_heap)(s_heap, &ch);
+    ch.ptr += (SIZE_T)slot * s_inc;
+    dev->lpVtbl->CreateShaderResourceView(dev, res, NULL, ch);
+}
+
 /* The back buffer never changes size while the game runs, so the copy is made once. */
 static int create_copy(ID3D12Device* dev, unsigned w, unsigned h)
 {
@@ -175,15 +201,7 @@ static int create_copy(ID3D12Device* dev, unsigned w, unsigned h)
                                                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, NULL,
                                                       &IID_ID3D12Resource, (void**)&s_copy);
     if (FAILED(hr)) return fail("frame copy", hr);
-    D3D12_DESCRIPTOR_HEAP_DESC hd = {0};
-    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors = 1;
-    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-    hr = dev->lpVtbl->CreateDescriptorHeap(dev, &hd, &IID_ID3D12DescriptorHeap, (void**)&s_heap);
-    if (FAILED(hr)) return fail("descriptor heap", hr);
-    D3D12_CPU_DESCRIPTOR_HANDLE ch;
-    RSX_D3D12_CPU_HEAP_START(s_heap)(s_heap, &ch);
-    dev->lpVtbl->CreateShaderResourceView(dev, s_copy, NULL, ch);
+    write_srv(dev, s_copy, 0);
     s_w = w; s_h = h;
     return 1;
 }
@@ -195,19 +213,57 @@ static int env_percent(const char* name)
     return v < 0 ? 0 : v > 100 ? 100 : v;
 }
 
+static int pass_ready(ID3D12Device* dev, unsigned w, unsigned h)
+{
+    if (s_pass == 0) {
+        s_aa = env_percent("RAMAPORT_AA") != 0;
+        s_sharpen = env_percent("RAMAPORT_SHARPEN");
+        s_pass = create_pipeline(dev) > 0 && create_heap(dev) > 0 ? 1 : -1;
+        if (s_pass > 0)
+            fprintf(stderr, "[POSTAA] anti-aliasing %s, sharpening %d%% (%ux%u)\n", s_aa ? "on" : "off", s_sharpen, w, h);
+    }
+    return s_pass > 0;
+}
+
+static void record_pass(ID3D12GraphicsCommandList* cl, unsigned slot, D3D12_CPU_DESCRIPTOR_HANDLE rtv,
+                        unsigned w, unsigned h, int filter)
+{
+    const D3D12_VIEWPORT vp = { 0, 0, (float)w, (float)h, 0, 1 };
+    const D3D12_RECT sc = { 0, 0, (LONG)w, (LONG)h };
+    const float c[4] = { 1.0f / (float)w, 1.0f / (float)h, filter && s_aa ? 1.0f : 0.0f,
+                         filter ? (float)s_sharpen / 100.0f : 0.0f };
+    D3D12_GPU_DESCRIPTOR_HANDLE gh;
+    RSX_D3D12_GPU_HEAP_START(s_heap)(s_heap, &gh);
+    gh.ptr += (UINT64)slot * s_inc;
+    cl->lpVtbl->OMSetRenderTargets(cl, 1, &rtv, FALSE, NULL);
+    cl->lpVtbl->RSSetViewports(cl, 1, &vp);
+    cl->lpVtbl->RSSetScissorRects(cl, 1, &sc);
+    cl->lpVtbl->SetGraphicsRootSignature(cl, s_root);
+    cl->lpVtbl->SetDescriptorHeaps(cl, 1, &s_heap);
+    cl->lpVtbl->SetGraphicsRoot32BitConstants(cl, 0, 4, c, 0);
+    cl->lpVtbl->SetGraphicsRootDescriptorTable(cl, 1, gh);
+    cl->lpVtbl->SetPipelineState(cl, s_pso);
+    cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    cl->lpVtbl->DrawInstanced(cl, 3, 1, 0, 0);
+}
+
+int rsx_post_aa_draw(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, ID3D12Resource* src,
+                     D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned w, unsigned h, int filter)
+{
+    static unsigned next = 0;
+    if (!pass_ready(dev, w, h)) return 0;
+    const unsigned slot = 1u + next++ % (SRV_SLOTS - 1u);
+    write_srv(dev, src, slot);
+    record_pass(cl, slot, rtv, w, h, filter);
+    return 1;
+}
+
 int rsx_post_aa_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, ID3D12Resource* backbuffer,
                        D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned w, unsigned h)
 {
-    if (s_state == 0) {
-        s_aa = env_percent("RAMAPORT_AA") != 0;
-        s_sharpen = env_percent("RAMAPORT_SHARPEN");
-        s_state = -1;
-        if ((s_aa || s_sharpen) && create_pipeline(dev) > 0 && create_copy(dev, w, h) > 0) {
-            s_state = 1;
-            fprintf(stderr, "[POSTAA] anti-aliasing %s, sharpening %d%% (%ux%u)\n", s_aa ? "on" : "off", s_sharpen, w, h);
-        }
-    }
-    if (s_state < 0 || w != s_w || h != s_h) return 0;
+    if (!pass_ready(dev, w, h) || (!s_aa && !s_sharpen)) return 0;
+    if (s_inplace == 0) s_inplace = create_copy(dev, w, h);
+    if (s_inplace < 0 || w != s_w || h != s_h) return 0;
 
     D3D12_RESOURCE_BARRIER b[2];
     memset(b, 0, sizeof b);
@@ -226,22 +282,7 @@ int rsx_post_aa_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, ID3D12R
     b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
     b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     cl->lpVtbl->ResourceBarrier(cl, 2, b);
-
-    const D3D12_VIEWPORT vp = { 0, 0, (float)w, (float)h, 0, 1 };
-    const D3D12_RECT sc = { 0, 0, (LONG)w, (LONG)h };
-    const float c[4] = { 1.0f / (float)w, 1.0f / (float)h, s_aa ? 1.0f : 0.0f, (float)s_sharpen / 100.0f };
-    D3D12_GPU_DESCRIPTOR_HANDLE gh;
-    RSX_D3D12_GPU_HEAP_START(s_heap)(s_heap, &gh);
-    cl->lpVtbl->OMSetRenderTargets(cl, 1, &rtv, FALSE, NULL);
-    cl->lpVtbl->RSSetViewports(cl, 1, &vp);
-    cl->lpVtbl->RSSetScissorRects(cl, 1, &sc);
-    cl->lpVtbl->SetGraphicsRootSignature(cl, s_root);
-    cl->lpVtbl->SetDescriptorHeaps(cl, 1, &s_heap);
-    cl->lpVtbl->SetGraphicsRoot32BitConstants(cl, 0, 4, c, 0);
-    cl->lpVtbl->SetGraphicsRootDescriptorTable(cl, 1, gh);
-    cl->lpVtbl->SetPipelineState(cl, s_pso);
-    cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    cl->lpVtbl->DrawInstanced(cl, 3, 1, 0, 0);
+    record_pass(cl, 0, rtv, w, h, 1);
     return 1;
 }
 #endif

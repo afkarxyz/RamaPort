@@ -641,6 +641,7 @@ static ID3D12PipelineState* s_bound_pso;
 static D3D12_VIEWPORT s_bound_viewport;
 static D3D12_RECT s_bound_scissor;
 static int s_bound_rect_valid;
+static int s_rf_filtered = 0;   /* this frame went to the back buffer through rsx_post_aa_draw, already filtered */
 static void cmd_state_reset(void) { s_bound_pso = NULL; s_bound_rect_valid = 0; }
 static void cmd_pso(ID3D12PipelineState* pso)
 {
@@ -1040,6 +1041,7 @@ static u64 s_req_verts = 0, s_req_draws = 0, s_drop_draws = 0;
  * Feeding it the previous frame costs one frame of latency, which for a water
  * reflection is not visible. */
 static ID3D12Resource* s_screen_copy = NULL;
+static int s_screen_wanted = 0;   /* a draw has asked for it: until then no frame is copied */
 /* v28: shadow-map stand-in (see the [SHADOW] bind in the prepass). */
 static int shadows_on(void)
 {
@@ -1489,6 +1491,82 @@ static void d3d12_dred_enable(void)
 
 static void d3d12_dred_report(void);
 
+/* [GPUMARK] Pass markers that outlive a lost GPU, always on (GPUMARK=0 off). At each render pass the GPU writes the
+ * pass number twice: when it reaches the pass and when all work before it has left the pipeline. The buffer is our own
+ * memory opened as a D3D12 heap, so it stays readable after the device is removed, and the first loss already tells
+ * which passes were unfinished. DRED gives single commands, but it costs more and only runs after a loss. */
+#define MK_MAX 512u
+static ID3D12GraphicsCommandList2* s_mk_list;
+static volatile u32* s_mk_mem;      /* [0] last pass reached, [1] last pass finished: exec << 9 | index */
+static u64 s_mk_va;
+static u32 s_mk_exec, s_mk_n[2];
+static struct { u32 draw, off; u16 w, h; u8 kind, nrt; } s_mk_lab[2][MK_MAX];
+enum { MK_BEGIN = 1, MK_PASS, MK_PRESENT, MK_END };
+static void gpumark_init(void)
+{
+    const char* e = getenv("GPUMARK");
+    if (e && *e == '0') return;
+    ID3D12Device3* d3 = NULL;
+    ID3D12Heap* heap = NULL;
+    ID3D12Resource* buf = NULL;
+    void* mem = VirtualAlloc(NULL, 65536, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    HRESULT hr = mem ? s_d3d.device->lpVtbl->QueryInterface(s_d3d.device, &IID_ID3D12Device3, (void**)&d3) : E_OUTOFMEMORY;
+    if (SUCCEEDED(hr)) hr = d3->lpVtbl->OpenExistingHeapFromAddress(d3, mem, &IID_ID3D12Heap, (void**)&heap);
+    if (SUCCEEDED(hr)) {
+        D3D12_RESOURCE_DESC bd = {0};
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = 65536; bd.Height = 1; bd.DepthOrArraySize = 1;
+        bd.MipLevels = 1; bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
+        hr = s_d3d.device->lpVtbl->CreatePlacedResource(s_d3d.device, heap, 0, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                        NULL, &IID_ID3D12Resource, (void**)&buf);
+    }
+    if (SUCCEEDED(hr)) hr = s_d3d.cmd_list->lpVtbl->QueryInterface(s_d3d.cmd_list, &IID_ID3D12GraphicsCommandList2, (void**)&s_mk_list);
+    if (d3) d3->lpVtbl->Release(d3);
+    if (FAILED(hr)) {   /* only the evidence is missing: the game runs as before */
+        if (buf) buf->lpVtbl->Release(buf);
+        if (heap) heap->lpVtbl->Release(heap);
+        if (mem) VirtualFree(mem, 0, MEM_RELEASE);
+        s_mk_list = NULL;
+        fprintf(stderr, "[GPUMARK] not available (0x%08lX)\n", (unsigned long)hr);
+        return;
+    }
+    s_mk_mem = (volatile u32*)mem;   /* buf and heap live as long as the process */
+    s_mk_va = buf->lpVtbl->GetGPUVirtualAddress(buf);
+}
+static void gpumark(u8 kind, u32 draw, u32 off, u32 w, u32 h, u32 nrt)
+{
+    if (!s_mk_list) return;
+    if (kind == MK_BEGIN) s_mk_n[++s_mk_exec & 1u] = 0;
+    const u32 p = s_mk_exec & 1u, i = s_mk_n[p];
+    if (i >= MK_MAX - (kind == MK_END ? 0u : 1u)) return;   /* the last place is kept for MK_END */
+    s_mk_lab[p][i].kind = kind; s_mk_lab[p][i].draw = draw; s_mk_lab[p][i].off = off;
+    s_mk_lab[p][i].w = (u16)w; s_mk_lab[p][i].h = (u16)h; s_mk_lab[p][i].nrt = (u8)nrt;
+    s_mk_n[p] = i + 1;
+    const u32 v = s_mk_exec << 9 | i;
+    const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER at[2] = { { s_mk_va, v }, { s_mk_va + 4, v } };
+    static const D3D12_WRITEBUFFERIMMEDIATE_MODE mode[2] = { D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN,
+                                                             D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT };
+    s_mk_list->lpVtbl->WriteBufferImmediate(s_mk_list, 2, at, mode);
+}
+static void gpumark_report(void)
+{
+    if (!s_mk_list) return;
+    const u32 in = s_mk_mem[0], out = s_mk_mem[1], mask = 0xFFFFFFFFu >> 9;
+    fprintf(stderr, "[GPUMARK] recorded frame %u; the GPU reached pass %u of frame %u and finished the work before pass %u of frame %u\n",
+            s_mk_exec & mask, in & (MK_MAX - 1), in >> 9, out & (MK_MAX - 1), out >> 9);
+    const u32 fr = out >> 9;
+    if (((s_mk_exec - fr) & mask) > 1u) return;   /* labels are kept for two frames */
+    const u32 p = fr & 1u, n = s_mk_n[p], first = out & (MK_MAX - 1);
+    const u32 last = (in >> 9) == fr ? (in & (MK_MAX - 1)) : n;
+    if (first + 1u >= n) { fprintf(stderr, "[GPUMARK]   that frame was complete: the GPU was lost outside its commands\n"); return; }
+    for (u32 i = first; i < n && i <= last + 1u && i < first + 24u; i++) {
+        static const char* const kind[] = { "?", "frame start", "pass", "picture to the screen", "frame end" };
+        fprintf(stderr, "[GPUMARK]   pass %u: %s, from draw %u, target 0x%X %ux%u x%u%s\n", i, kind[s_mk_lab[p][i].kind],
+                s_mk_lab[p][i].draw, s_mk_lab[p][i].off, s_mk_lab[p][i].w, s_mk_lab[p][i].h, s_mk_lab[p][i].nrt,
+                i > last ? "  (not reached)" : "  <== unfinished");
+    }
+}
+
 static int init_d3d12(u32 width, u32 height)
 {
     HRESULT hr;
@@ -1785,6 +1863,7 @@ static int init_d3d12(u32 width, u32 height)
 
     /* Close the command list (it starts in recording state) */
     s_d3d.cmd_list->lpVtbl->Close(s_d3d.cmd_list);
+    gpumark_init();
 
     /* Create fence */
     hr = s_d3d.device->lpVtbl->CreateFence(
@@ -8695,7 +8774,7 @@ static void screen_copy_capture(u32 fi)
 {
     static int en = -1;
     if (en < 0) { const char* e = getenv("SCREEN_AS_TEX"); en = e ? atoi(e) : 1; }
-    if (!en || !s_d3d.device) return;
+    if (!en || !s_screen_wanted || !s_d3d.device) return;
             if (!s_screen_copy) {
                 D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
                 D3D12_RESOURCE_DESC td = {0};
@@ -8985,6 +9064,7 @@ static void d3d12_present_failed(HRESULT ph)
         static int s_boxed = 0;
         if (!s_boxed) {
             s_boxed = 1;
+            gpumark_report();
             d3d12_dred_report();
             fflush(stdout); fflush(stderr);
             HANDLE th = CreateThread(NULL, 0, d3d12_device_lost_box, (LPVOID)s_d3d.hwnd, 0, NULL);
@@ -9552,6 +9632,27 @@ static void gq_frame_end(void)
     if (s_gq_n[p]) s_d3d.cmd_list->lpVtbl->ResolveQueryData(s_d3d.cmd_list, s_gq_heap, D3D12_QUERY_TYPE_TIMESTAMP,
                                                            (UINT)(p * GQ_N), s_gq_n[p], s_gq_rb, (UINT64)p * GQ_N * 8);
 }
+/* Puts the finished display buffer on the back buffer with one draw, filtered on the way when this frame is shown and
+ * nothing else changes the picture first. It used to be a CopyTextureRegion, which is where the GPU of RamaPort #6
+ * hung, and a second copy for the filter to read. 0 = could not: copy it. PRESENT_DRAW=0 = always copy. */
+static int present_draw(int slot, D3D12_CPU_DESCRIPTOR_HANDLE rtv)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("PRESENT_DRAW"); on = (e && *e == '0') ? 0 : 1; }
+    if (!on) return 0;
+    int filter = s_rf_present && !s_composite_src && !getenv("GCM_GUEST_FB");
+#ifdef PS3RECOMP_DLSS
+    if (rsx_dlss_active()) filter = 0;   /* DLSS and FSR do their own */
+#endif
+    gpumark(MK_PRESENT, s_rf_count, s_d3d.off_rt[slot].off, BBW, BBH, 1);
+    if (filter) gq_mark(GQ_AA);
+    off_rt_transition(slot, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    if (!rsx_post_aa_draw(s_d3d.device, s_d3d.cmd_list, s_d3d.off_rt[slot].res, rtv, BBW, BBH, filter)) return 0;
+    cmd_state_reset();
+    s_rf_filtered = filter;
+    return 1;
+}
+
 static void render_frame_exec(void)
 {
     double _rf0 = perf_on() ? perf_now() : 0.0;
@@ -9693,6 +9794,8 @@ static void render_frame_exec(void)
     s_d3d.cmd_allocators[fi]->lpVtbl->Reset(s_d3d.cmd_allocators[fi]);
     s_d3d.cmd_list->lpVtbl->Reset(s_d3d.cmd_list, s_d3d.cmd_allocators[fi], NULL);
     cmd_state_reset();
+    s_rf_filtered = 0;
+    gpumark(MK_BEGIN, 0, 0, 0, 0, 0);
     gq_frame_begin();   /* v199 GPUPROF */
     vc_exec_copies(s_rf_parity);   /* v60 VCACHE: misses of this frame land before any draw */
 
@@ -10249,12 +10352,13 @@ static void render_frame_exec(void)
             const u32 _sbf = dr->tex[_u].fmt & 0x9F;
             const int _scr_fmt_ok = !(_sbf == 0x81 || _sbf == 0x8B ||
                                       (_sbf >= 0x86 && _sbf <= 0x88));
-            if (!_decl_cube && dr->tex[_u].set && s_screen_copy &&
+            if (!_decl_cube && dr->tex[_u].set &&
                 !(disp_as_rt() && off_rt_latest(dr->tex[_u].raw) >= 0) &&
                 dr->tex[_u].w == s_d3d.width && dr->tex[_u].h == s_d3d.height) {
                 static int en = -1;
                 if (en < 0) { const char* e = getenv("SCREEN_AS_TEX"); en = e ? atoi(e) : 1; }
-                if (en && (_scr_fmt_ok || en >= 2)) {
+                if (en && (_scr_fmt_ok || en >= 2)) s_screen_wanted = 1;   /* captured from this frame on */
+                if (en && (_scr_fmt_ok || en >= 2) && s_screen_copy) {
                     { static int _n = 0; if ((_n < 3 && _n++ < 3))
                         fprintf(stderr, "[SCREENTEX] bound frame copy at unit %d for"
                                         " fp=0x%X (%ux%u)%c", _u, dr->fp_addr,
@@ -10751,6 +10855,7 @@ static void render_frame_exec(void)
                     vp_last_w = vp.Width; vp_last_h = vp.Height;
                     gq_mark(((u64)((u32)vp.Width & 0xFFFFF) << 44) | ((u64)((u32)vp.Height & 0xFFFFF) << 24) | ((u64)nrt << 8)
                             | (want < 0 ? 0x10u : 0u) | (want_zs >= 0 ? 1u : 0u));   /* v199 GPUPROF */
+                    gpumark(MK_PASS, d, want >= 0 ? s_d3d.off_rt[want].off : 0u, (u32)vp.Width, (u32)vp.Height, nrt);
                     s_d3d.cmd_list->lpVtbl->OMSetRenderTargets(s_d3d.cmd_list, nrt, rh, FALSE, &dsv_use);
                     cmd_rect(&vp, &sc);
                     /* Old behaviour (shared buffer): wipe depth on every target
@@ -11188,6 +11293,9 @@ static void render_frame_exec(void)
                   cur_rt = 0x7FFF;   /* force the backbuffer rebind below */
               } else
 #endif
+              if (present_draw(last_disp_slot, rtv_handle)) {
+                  cur_rt = 0x7FFF;   /* force the backbuffer rebind below */
+              } else
               {
                 off_rt_transition(last_disp_slot, D3D12_RESOURCE_STATE_COPY_SOURCE);
                 D3D12_RESOURCE_BARRIER bb = {0};
@@ -11434,9 +11542,9 @@ skip_dump_consider: ;
 #endif
     /* Anti-aliasing and sharpening of the finished game image, before the port's overlay (DLSS / FSR do their own). */
 #ifdef PS3RECOMP_DLSS
-    if (s_rf_present && !rsx_dlss_active())
+    if (s_rf_present && !s_rf_filtered && !rsx_dlss_active())
 #else
-    if (s_rf_present)
+    if (s_rf_present && !s_rf_filtered)
 #endif
     {
         D3D12_CPU_DESCRIPTOR_HANDLE ah;
@@ -11531,6 +11639,7 @@ skip_dump_consider: ;
     /* Close and execute */
     rft_mark(RFT_TAIL1);
     gq_frame_end();   /* v199 GPUPROF */
+    gpumark(MK_END, s_rf_count, 0, 0, 0, 0);
     s_d3d.cmd_list->lpVtbl->Close(s_d3d.cmd_list);
     ID3D12CommandList* cmd_lists[] = {(ID3D12CommandList*)s_d3d.cmd_list};
     s_d3d.cmd_queue->lpVtbl->ExecuteCommandLists(s_d3d.cmd_queue, 1, cmd_lists);
